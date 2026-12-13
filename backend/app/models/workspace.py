@@ -10,8 +10,10 @@ from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.concept_node import ConceptNode
+    from app.models.diagnostic_question import DiagnosticQuestion
     from app.models.prerequisite_edge import PrerequisiteEdge
     from app.models.user_mastery import UserMastery
+    from app.models.workspace_settings import WorkspaceSettings
 
 
 class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -26,6 +28,11 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
     )
 
+    bkt_settings_row: Mapped["WorkspaceSettings | None"] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
     concept_nodes: Mapped[list["ConceptNode"]] = relationship(
         back_populates="workspace",
         cascade="all, delete-orphan",
@@ -35,6 +42,10 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     mastery_records: Mapped[list["UserMastery"]] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+    )
+    diagnostic_questions: Mapped[list["DiagnosticQuestion"]] = relationship(
         back_populates="workspace",
         cascade="all, delete-orphan",
     )

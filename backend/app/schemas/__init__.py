@@ -1,5 +1,14 @@
 """Pydantic schemas package."""
 
+from app.schemas.diagnostic import (
+    DiagnosticNextRequest,
+    DiagnosticNextResponse,
+    DiagnosticQuestionPublic,
+    DiagnosticSubmitRequest,
+    DiagnosticSubmitResponse,
+    GeneratedQuestionPayload,
+    RootGapStep,
+)
 from app.schemas.graph import (
     ConceptNodePayload,
     ConceptNodeRead,
@@ -18,10 +27,17 @@ from app.schemas.workspace import (
 __all__ = [
     "ConceptNodePayload",
     "ConceptNodeRead",
+    "DiagnosticNextRequest",
+    "DiagnosticNextResponse",
+    "DiagnosticQuestionPublic",
+    "DiagnosticSubmitRequest",
+    "DiagnosticSubmitResponse",
+    "GeneratedQuestionPayload",
     "GraphResponse",
     "PrerequisiteEdgePayload",
     "PrerequisiteEdgeRead",
     "RemovedEdgeInfo",
+    "RootGapStep",
     "SyllabusGraphPayload",
     "WorkspaceBKTSettings",
     "WorkspaceBKTSettingsOverride",

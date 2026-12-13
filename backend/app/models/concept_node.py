@@ -11,6 +11,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base, UUIDPrimaryKeyMixin, utc_now
 
 if TYPE_CHECKING:
+    from app.models.diagnostic_question import DiagnosticQuestion
     from app.models.prerequisite_edge import PrerequisiteEdge
     from app.models.user_mastery import UserMastery
     from app.models.workspace import Workspace
@@ -57,6 +58,10 @@ class ConceptNode(UUIDPrimaryKeyMixin, Base):
         cascade="all, delete-orphan",
     )
     mastery_records: Mapped[list["UserMastery"]] = relationship(
+        back_populates="node",
+        cascade="all, delete-orphan",
+    )
+    diagnostic_questions: Mapped[list["DiagnosticQuestion"]] = relationship(
         back_populates="node",
         cascade="all, delete-orphan",
     )

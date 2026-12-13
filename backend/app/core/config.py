@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     default_p_guess: float = Field(default=0.20, ge=0.0, lt=1.0)
     default_mastery_threshold: float = Field(default=0.85, gt=0.0, le=1.0)
 
+    # Diagnostic Question Defaults
+    default_question_type: Literal["mcq", "short_answer"] = Field(default="mcq")
+    default_mcq_options_count: int = Field(default=4, ge=2, le=6)
+
     # Ingestion Limits
     max_pdf_upload_bytes: int = Field(default=20_971_520, gt=0)
 

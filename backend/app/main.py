@@ -3,6 +3,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.routes.diagnostic import router as diagnostic_router
 from app.api.routes.workspaces import router as workspaces_router
 from app.core.config import Settings, get_settings
 
@@ -22,6 +23,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     application.include_router(workspaces_router)
+    application.include_router(diagnostic_router)
 
     @application.get("/health", tags=["system"])
     async def health_check() -> dict[str, str]:

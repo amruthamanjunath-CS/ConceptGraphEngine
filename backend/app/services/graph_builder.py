@@ -13,6 +13,7 @@ from app.core.llm import LLMProvider
 from app.models.concept_node import ConceptNode
 from app.models.prerequisite_edge import PrerequisiteEdge
 from app.models.workspace import Workspace
+from app.models.workspace_settings import WorkspaceSettings
 from app.schemas.graph import (
     ConceptNodePayload,
     ConceptNodeRead,
@@ -207,6 +208,17 @@ async def ingest_syllabus(
     session.add(workspace)
     await session.flush()
 
+    session.add(
+        WorkspaceSettings(
+            workspace_id=workspace.id,
+            p_init=bkt_settings.p_init,
+            p_transit=bkt_settings.p_transit,
+            p_slip=bkt_settings.p_slip,
+            p_guess=bkt_settings.p_guess,
+            mastery_threshold=bkt_settings.mastery_threshold,
+        )
+    )
+
     key_to_node: dict[str, ConceptNode] = {}
     for node_payload in dag_payload.nodes:
         metadata: dict[str, object] = {}
@@ -258,6 +270,7 @@ async def get_workspace_graph(session: AsyncSession, workspace_id: UUID) -> Grap
         select(Workspace)
         .where(Workspace.id == workspace_id)
         .options(
+            selectinload(Workspace.bkt_settings_row),
             selectinload(Workspace.concept_nodes),
             selectinload(Workspace.prerequisite_edges),
         )
@@ -282,11 +295,23 @@ async def get_workspace_graph(session: AsyncSession, workspace_id: UUID) -> Grap
 
     topological_order = list(nx.topological_sort(dag))
 
+    resolved_settings = (
+        WorkspaceBKTSettings(
+            p_init=workspace.bkt_settings_row.p_init,
+            p_transit=workspace.bkt_settings_row.p_transit,
+            p_slip=workspace.bkt_settings_row.p_slip,
+            p_guess=workspace.bkt_settings_row.p_guess,
+            mastery_threshold=workspace.bkt_settings_row.mastery_threshold,
+        )
+        if workspace.bkt_settings_row is not None
+        else WorkspaceBKTSettings.model_validate(workspace.settings)
+    )
+
     return GraphResponse(
         workspace_id=workspace.id,
         title=workspace.title,
         source_filename=workspace.source_filename,
-        settings=WorkspaceBKTSettings.model_validate(workspace.settings),
+        settings=resolved_settings,
         nodes=[ConceptNodeRead.model_validate(node) for node in ordered_nodes],
         edges=[
             PrerequisiteEdgeRead(
