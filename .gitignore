@@ -1,0 +1,27 @@
+# Environment & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+frontend/.env.local
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node.js & Next.js build artifacts
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+*.tsbuildinfo
+
+# OS & editor files
+.DS_Store
+Thumbs.db
