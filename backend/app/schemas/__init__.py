@@ -18,10 +18,15 @@ from app.schemas.graph import (
     SyllabusGraphPayload,
 )
 from app.schemas.workspace import (
+    NodeMasteryRead,
     RemovedEdgeInfo,
     WorkspaceBKTSettings,
     WorkspaceBKTSettingsOverride,
     WorkspaceIngestResponse,
+    WorkspaceListResponse,
+    WorkspaceMasteryResponse,
+    WorkspaceSettingsUpdateResponse,
+    WorkspaceSummary,
 )
 
 __all__ = [
@@ -34,6 +39,7 @@ __all__ = [
     "DiagnosticSubmitResponse",
     "GeneratedQuestionPayload",
     "GraphResponse",
+    "NodeMasteryRead",
     "PrerequisiteEdgePayload",
     "PrerequisiteEdgeRead",
     "RemovedEdgeInfo",
@@ -42,4 +48,8 @@ __all__ = [
     "WorkspaceBKTSettings",
     "WorkspaceBKTSettingsOverride",
     "WorkspaceIngestResponse",
+    "WorkspaceListResponse",
+    "WorkspaceMasteryResponse",
+    "WorkspaceSettingsUpdateResponse",
+    "WorkspaceSummary",
 ]

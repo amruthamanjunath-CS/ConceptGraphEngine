@@ -1,8 +1,9 @@
 """Workspace ORM model representing an uploaded syllabus and its BKT settings."""
 
 from typing import TYPE_CHECKING, Any
+import uuid
 
-from sqlalchemy import JSON, String
+from sqlalchemy import JSON, Boolean, ForeignKey, Integer, String, Text, Uuid, false
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -12,6 +13,8 @@ if TYPE_CHECKING:
     from app.models.concept_node import ConceptNode
     from app.models.diagnostic_question import DiagnosticQuestion
     from app.models.prerequisite_edge import PrerequisiteEdge
+    from app.models.source_chunk import SourceChunk
+    from app.models.user import User
     from app.models.user_mastery import UserMastery
     from app.models.workspace_settings import WorkspaceSettings
 
@@ -21,12 +24,47 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __tablename__ = "workspaces"
 
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     source_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    ingest_status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="completed",
+        server_default="completed",
+    )
+    ingest_progress: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=100,
+        server_default="100",
+    )
+    ingest_stage: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ingest_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    enabled_question_types: Mapped[list[str]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        default=lambda: ["mcq", "short_answer", "long_answer", "applied"],
+    )
+    is_public: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+        index=True,
+    )
     settings: Mapped[dict[str, Any]] = mapped_column(
         JSON().with_variant(JSONB(), "postgresql"),
         nullable=False,
     )
+
+    owner: Mapped["User | None"] = relationship(back_populates="workspaces")
 
     bkt_settings_row: Mapped["WorkspaceSettings | None"] = relationship(
         back_populates="workspace",
@@ -46,6 +84,10 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     diagnostic_questions: Mapped[list["DiagnosticQuestion"]] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+    )
+    source_chunks: Mapped[list["SourceChunk"]] = relationship(
         back_populates="workspace",
         cascade="all, delete-orphan",
     )

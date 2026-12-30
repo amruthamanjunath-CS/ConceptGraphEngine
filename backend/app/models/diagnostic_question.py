@@ -46,6 +46,19 @@ class DiagnosticQuestion(UUIDPrimaryKeyMixin, Base):
         nullable=False,
         default=list,
     )
+    required_keywords: Mapped[list[str]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        default=list,
+    )
+    model_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_page_range: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    origin: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="study_pack",
+        server_default="study_pack",
+    )
     micro_explanation: Mapped[str] = mapped_column(Text, nullable=False)
     is_answered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     answered_correctly: Mapped[bool | None] = mapped_column(Boolean, nullable=True)

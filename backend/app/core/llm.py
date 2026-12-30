@@ -3,16 +3,23 @@
 from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import Awaitable, Callable
+from functools import lru_cache
+import logging
 from pathlib import Path
 import random
+import time
 from typing import Any, TypeVar
 
 from google import genai
+from google.genai import _interactions as genai_interactions
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 import httpx
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -23,6 +30,10 @@ class LLMError(Exception):
 
 class LLMRateLimitError(LLMError):
     """Raised when an LLM provider exceeds retry attempts after 429 rate limits."""
+
+
+class LLMTimeoutError(LLMError):
+    """Raised when an LLM provider request exceeds LLM_TIMEOUT_SECONDS."""
 
 
 class LLMValidationError(LLMError):
@@ -58,6 +69,8 @@ class LLMProvider(ABC):
         prompt_name: str,
         context: dict[str, Any],
         response_model: type[T],
+        thinking_budget: int | None = None,
+        temperature: float | None = None,
     ) -> T:
         """Execute a prompt and return a Pydantic-validated structured response."""
 
@@ -88,13 +101,28 @@ class GeminiProvider(LLMProvider):
         jitter = random.uniform(0.0, self._settings.llm_backoff_base_seconds)
         return min(self._settings.llm_backoff_max_seconds, capped + jitter)
 
+    def _resolve_thinking_level(self, thinking_budget: int) -> str:
+        """Map numeric thinking_budget to an Interactions API thinking_level string."""
+        model_lower = self._model.lower()
+        if thinking_budget == 0 and any(
+            token in model_lower
+            for token in ("flash-lite", "3.6-flash", "3-flash-preview", "robotics-er-2-preview")
+        ):
+            return "minimal"
+        if thinking_budget == 0:
+            return "low"
+        return "medium"
+
     async def generate_structured(
         self,
         prompt_name: str,
         context: dict[str, Any],
         response_model: type[T],
+        thinking_budget: int | None = None,
+        temperature: float | None = None,
     ) -> T:
-        """Call Gemini Interactions API with JSON schema enforcement and 429 retry backoff."""
+        """Call Gemini async API with JSON schema enforcement, thinking/temperature control, and 429 backoff."""
+        t_start = time.perf_counter()
         prompt_text = self.render_prompt(prompt_name, context)
         response_format = {
             "type": "text",
@@ -102,34 +130,166 @@ class GeminiProvider(LLMProvider):
             "schema": response_model.model_json_schema(),
         }
 
-        last_rate_limit_error: Exception | None = None
-        for attempt in range(self._settings.llm_max_retries + 1):
-            try:
-                interaction = await self._client.aio.interactions.create(
-                    model=self._model,
-                    input=prompt_text,
-                    response_format=response_format,
-                )
-            except genai_errors.APIError as exc:
-                if getattr(exc, "code", None) == self.HTTP_TOO_MANY_REQUESTS:
-                    last_rate_limit_error = exc
-                    if attempt < self._settings.llm_max_retries:
-                        await self._sleep(self._compute_backoff_delay(attempt))
-                        continue
-                    raise LLMRateLimitError(
-                        "Gemini API rate limit (429) persisted after retries."
-                    ) from exc
-                raise LLMError(f"Gemini API error ({exc.code}): {exc.message}") from exc
+        effective_temperature = (
+            temperature
+            if temperature is not None
+            else (
+                self._settings.gemini_extraction_temperature
+                if prompt_name == "extract_graph"
+                else None
+            )
+        )
+        effective_budget = (
+            thinking_budget
+            if thinking_budget is not None
+            else (
+                self._settings.gemini_diagnostic_thinking_budget
+                if prompt_name != "extract_graph"
+                else None
+            )
+        )
+        use_generate_content_budget = (
+            effective_budget is not None and "2.5" in self._model.lower()
+        )
+        generation_config: dict[str, Any] | None = None
+        if not use_generate_content_budget:
+            cfg: dict[str, Any] = {}
+            if effective_budget is not None:
+                cfg["thinking_level"] = self._resolve_thinking_level(effective_budget)
+            if effective_temperature is not None:
+                cfg["temperature"] = effective_temperature
+            if cfg:
+                generation_config = cfg
 
-            raw_text = getattr(interaction, "output_text", None)
-            if not raw_text:
-                raise LLMValidationError("Gemini interaction returned empty output_text.")
-            try:
-                return response_model.model_validate_json(raw_text)
-            except ValidationError as exc:
-                raise LLMValidationError(
-                    f"Gemini output failed Pydantic validation for {response_model.__name__}: {exc}"
-                ) from exc
+        last_rate_limit_error: Exception | None = None
+        try:
+            async with asyncio.timeout(self._settings.llm_timeout_seconds):
+                for attempt in range(self._settings.llm_max_retries + 1):
+                    t_attempt = time.perf_counter()
+                    try:
+                        if use_generate_content_budget:
+                            gc_kwargs: dict[str, Any] = {
+                                "response_mime_type": "application/json",
+                                "response_schema": response_model,
+                                "thinking_config": genai_types.ThinkingConfig(
+                                    thinking_budget=effective_budget
+                                ),
+                            }
+                            if effective_temperature is not None:
+                                gc_kwargs["temperature"] = effective_temperature
+                            response = await self._client.aio.models.generate_content(
+                                model=self._model,
+                                contents=prompt_text,
+                                config=genai_types.GenerateContentConfig(**gc_kwargs),
+                            )
+                            raw_text = getattr(response, "text", None)
+                        else:
+                            create_kwargs: dict[str, Any] = {
+                                "model": self._model,
+                                "input": prompt_text,
+                                "response_format": response_format,
+                                "timeout": self._settings.llm_timeout_seconds,
+                            }
+                            if generation_config is not None:
+                                create_kwargs["generation_config"] = generation_config
+                            interaction = await self._client.aio.interactions.create(
+                                **create_kwargs
+                            )
+                            raw_text = getattr(interaction, "output_text", None)
+                    except genai_interactions.APITimeoutError as exc:
+                        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                        logger.warning(
+                            "GeminiProvider Interactions timeout model=%s prompt=%s elapsed_ms=%.1f limit_s=%.1f",
+                            self._model,
+                            prompt_name,
+                            elapsed_ms,
+                            self._settings.llm_timeout_seconds,
+                        )
+                        raise LLMTimeoutError(
+                            f"Gemini API request timed out after {self._settings.llm_timeout_seconds:g}s."
+                        ) from exc
+                    except genai_interactions.APIConnectionError as exc:
+                        if attempt < self._settings.llm_max_retries:
+                            delay = self._compute_backoff_delay(attempt)
+                            logger.warning(
+                                "Gemini connection error on model=%s prompt=%s attempt=%d; retrying in %.2fs: %s",
+                                self._model,
+                                prompt_name,
+                                attempt + 1,
+                                delay,
+                                exc,
+                            )
+                            await self._sleep(delay)
+                            continue
+                        raise LLMError(
+                            "Gemini API connection failed after retries. Please check your network and try again."
+                        ) from exc
+                    except (genai_errors.APIError, genai_interactions.APIError) as exc:
+                        status_code = getattr(exc, "code", None)
+                        if status_code is None:
+                            status_code = getattr(exc, "status_code", None)
+                        if (
+                            status_code == self.HTTP_TOO_MANY_REQUESTS
+                            or isinstance(exc, genai_interactions.RateLimitError)
+                        ):
+                            last_rate_limit_error = exc
+                            if attempt < self._settings.llm_max_retries:
+                                delay = self._compute_backoff_delay(attempt)
+                                logger.warning(
+                                    "Gemini 429 rate limit on model=%s prompt=%s attempt=%d; retrying in %.2fs",
+                                    self._model,
+                                    prompt_name,
+                                    attempt + 1,
+                                    delay,
+                                )
+                                await self._sleep(delay)
+                                continue
+                            raise LLMRateLimitError(
+                                "Gemini API rate limit (429) persisted after retries."
+                            ) from exc
+                        error_detail = getattr(exc, "message", None) or str(exc)
+                        raise LLMError(
+                            f"Gemini API error ({status_code}): {error_detail}"
+                        ) from exc
+
+                    if not raw_text:
+                        raise LLMValidationError("Gemini interaction returned empty output_text.")
+                    try:
+                        parsed = response_model.model_validate_json(raw_text)
+                        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                        attempt_ms = (time.perf_counter() - t_attempt) * 1000.0
+                        logger.info(
+                            "GeminiProvider model=%s prompt=%s thinking=%s attempt=%d attempt_ms=%.1f total_ms=%.1f",
+                            self._model,
+                            prompt_name,
+                            generation_config.get("thinking_level")
+                            if generation_config
+                            else (f"budget:{effective_budget}" if use_generate_content_budget else "default"),
+                            attempt + 1,
+                            attempt_ms,
+                            elapsed_ms,
+                        )
+                        return parsed
+                    except ValidationError as exc:
+                        raise LLMValidationError(
+                            f"Gemini output failed Pydantic validation for {response_model.__name__}: {exc}"
+                        ) from exc
+        except TimeoutError as exc:
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            logger.warning(
+                "GeminiProvider timeout model=%s prompt=%s elapsed_ms=%.1f limit_s=%.1f",
+                self._model,
+                prompt_name,
+                elapsed_ms,
+                self._settings.llm_timeout_seconds,
+            )
+            if last_rate_limit_error is not None:
+                raise LLMRateLimitError(
+                    f"Gemini API rate limit (429) exceeded timeout of {self._settings.llm_timeout_seconds:g}s."
+                ) from last_rate_limit_error
+            raise LLMTimeoutError(
+                f"Gemini API request timed out after {self._settings.llm_timeout_seconds:g}s."
+            ) from exc
 
         raise LLMRateLimitError(
             "Gemini API rate limit (429) persisted after retries."
@@ -158,15 +318,28 @@ class OllamaProvider(LLMProvider):
         prompt_name: str,
         context: dict[str, Any],
         response_model: type[T],
+        thinking_budget: int | None = None,
+        temperature: float | None = None,
     ) -> T:
         """Call Ollama /api/chat with JSON schema format and validate via Pydantic v2."""
         prompt_text = self.render_prompt(prompt_name, context)
-        payload = {
+        effective_temperature = (
+            temperature
+            if temperature is not None
+            else (
+                self._settings.gemini_extraction_temperature
+                if prompt_name == "extract_graph"
+                else None
+            )
+        )
+        payload: dict[str, Any] = {
             "model": self._model,
             "messages": [{"role": "user", "content": prompt_text}],
             "stream": False,
             "format": response_model.model_json_schema(),
         }
+        if effective_temperature is not None:
+            payload["options"] = {"temperature": effective_temperature}
 
         async def _post(client: httpx.AsyncClient) -> httpx.Response:
             return await client.post(
@@ -182,6 +355,10 @@ class OllamaProvider(LLMProvider):
                 async with httpx.AsyncClient() as client:
                     response = await _post(client)
             response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(
+                f"Ollama request timed out after {self._settings.llm_timeout_seconds:g}s."
+            ) from exc
         except httpx.HTTPError as exc:
             raise LLMError(f"Ollama request failed: {exc}") from exc
 
@@ -206,3 +383,9 @@ def get_llm_provider(settings: Settings | None = None) -> LLMProvider:
     if resolved.llm_provider == "ollama":
         return OllamaProvider(resolved)
     raise ValueError(f"Unsupported LLM_PROVIDER: {resolved.llm_provider}")
+
+
+@lru_cache
+def get_cached_llm_provider() -> LLMProvider:
+    """Return a cached LLMProvider reusing the underlying async HTTP connection pool."""
+    return get_llm_provider(get_settings())

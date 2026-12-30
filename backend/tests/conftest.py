@@ -11,6 +11,7 @@ os.environ.setdefault("CORS_ORIGINS", '["http://localhost:3000"]')
 os.environ.setdefault("LLM_PROVIDER", "gemini")
 os.environ.setdefault("GEMINI_API_KEY", "test-gemini-key")
 os.environ.setdefault("GEMINI_MODEL", "gemini-4-hydrogen")
+os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-for-offline-pytest")
 
 import pymupdf
 import pytest
@@ -18,7 +19,29 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import Settings
+from app.core.security import create_access_token, hash_password
 from app.models import Base
+from app.models.user import User
+
+
+async def create_test_user_and_headers(
+    session: AsyncSession,
+    settings: Settings,
+    email: str = "test-user@example.com",
+    full_name: str = "Test Learner",
+    password: str = "StrongPass123!",
+) -> tuple[User, dict[str, str]]:
+    """Persist a synthetic test User and return (user, Authorization bearer headers)."""
+    user = User(
+        email=email.strip().lower(),
+        full_name=full_name,
+        hashed_password=hash_password(password),
+    )
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+    token, _ = create_access_token(user.id, settings)
+    return user, {"Authorization": f"Bearer {token}"}
 
 
 def make_test_settings(**overrides: object) -> Settings:
@@ -37,6 +60,9 @@ def make_test_settings(**overrides: object) -> Settings:
         "llm_backoff_base_seconds": 0.1,
         "llm_backoff_max_seconds": 1.0,
         "llm_timeout_seconds": 10.0,
+        "jwt_secret_key": "test-jwt-secret-key-for-offline-pytest",
+        "jwt_algorithm": "HS256",
+        "jwt_expire_minutes": 1440,
     }
     base.update(overrides)
     return Settings(_env_file=None, **base)

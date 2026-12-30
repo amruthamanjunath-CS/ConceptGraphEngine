@@ -32,7 +32,14 @@ class _FakeLLMProvider(LLMProvider):
         self._payload = payload
         self.received_context: dict[str, Any] | None = None
 
-    async def generate_structured(self, prompt_name: str, context: dict[str, Any], response_model):
+    async def generate_structured(
+        self,
+        prompt_name: str,
+        context: dict[str, Any],
+        response_model,
+        thinking_budget: int | None = None,
+        temperature: float | None = None,
+    ):
         self.received_context = context
         return response_model.model_validate(self._payload.model_dump())
 
@@ -147,3 +154,84 @@ async def test_get_workspace_graph_missing_raises(db_session) -> None:
     """Requesting a nonexistent workspace ID should raise WorkspaceNotFoundError."""
     with pytest.raises(WorkspaceNotFoundError):
         await get_workspace_graph(db_session, uuid4())
+
+
+async def test_zero_unmapped_source_chunks_on_boundary_omission(
+    db_session, test_settings, caplog
+) -> None:
+    """Unmapped boundary source_chunks are logged and attached to the nearest relevant node."""
+    import logging
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from app.models.concept_node import ConceptNode
+    from app.models.source_chunk import SourceChunk
+
+    # 3 distinct pages forced into 3 chunks via tight source_chunk_max_chars
+    tight_settings = test_settings.model_copy(update={"source_chunk_max_chars": 80})
+    page_0 = "Module 1: Linear Algebra\nVectors and matrices define linear vector spaces."
+    page_1 = "Module 2: Eigenvalues Bridge\nCharacteristic polynomial eigenvalue trace."
+    page_2 = "Module 3: Optimization\nGradient descent minimizes convex loss functions."
+    pdf_bytes = build_pdf_bytes([page_0, page_1, page_2])
+
+    # Fake LLM deliberately maps only chunk 0 and chunk 2, skipping middle boundary chunk 1
+    payload = SyllabusGraphPayload(
+        title="Math Course",
+        nodes=[
+            ConceptNodePayload(
+                concept_key="linear_algebra",
+                name="Linear Algebra",
+                description="Vectors, matrices, eigenvalues, and characteristic polynomial.",
+                source_chunk_indices=[0],
+            ),
+            ConceptNodePayload(
+                concept_key="optimization",
+                name="Optimization",
+                description="Gradient descent and loss minimization.",
+                source_chunk_indices=[2],
+            ),
+        ],
+        edges=[
+            PrerequisiteEdgePayload(
+                source_key="linear_algebra",
+                target_key="optimization",
+                weight=0.8,
+                rationale="Linear algebra supports optimization.",
+            )
+        ],
+    )
+    fake_llm = _FakeLLMProvider(tight_settings, payload)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.graph_builder"):
+        ingest_res = await ingest_syllabus(
+            session=db_session,
+            llm_provider=fake_llm,
+            settings=tight_settings,
+            pdf_bytes=pdf_bytes,
+            filename="math.pdf",
+        )
+
+    assert ingest_res.chunk_count >= 3
+    assert any("Unmapped source_chunk detected" in rec.message for rec in caplog.records)
+
+    chunks = (
+        await db_session.execute(
+            select(SourceChunk).where(SourceChunk.workspace_id == ingest_res.workspace_id)
+        )
+    ).scalars().all()
+    nodes = (
+        await db_session.execute(
+            select(ConceptNode)
+            .where(ConceptNode.workspace_id == ingest_res.workspace_id)
+            .options(selectinload(ConceptNode.source_chunks))
+        )
+    ).scalars().all()
+
+    mapped_chunk_ids = {c.id for node in nodes for c in node.source_chunks}
+    all_chunk_ids = {c.id for c in chunks}
+    assert all_chunk_ids == mapped_chunk_ids
+
+    # Boundary chunk mentioning eigenvalue/characteristic polynomial should attach to linear_algebra
+    la_node = next(n for n in nodes if n.concept_key == "linear_algebra")
+    assert any("eigenvalue" in c.content_text.casefold() for c in la_node.source_chunks)

@@ -21,6 +21,8 @@ class ConceptNodePayload(BaseModel):
     description: str = Field(default="")
     difficulty_tier: int | None = Field(default=None, ge=1, le=5)
     tags: list[str] = Field(default_factory=list)
+    module_hint: str | None = Field(default=None, max_length=255)
+    source_chunk_indices: list[int] = Field(default_factory=list)
 
     @field_validator("concept_key")
     @classmethod
@@ -79,6 +81,11 @@ class ConceptNodeRead(BaseModel):
     concept_key: str
     name: str
     description: str
+    notes_markdown: str | None = None
+    pack_status: str = "queued"
+    pack_error: str | None = None
+    source_page_ranges: list[str] = Field(default_factory=list)
+    question_counts_by_type: dict[str, int] = Field(default_factory=dict)
     metadata_json: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
 
@@ -103,6 +110,11 @@ class GraphResponse(BaseModel):
     workspace_id: UUID
     title: str
     source_filename: str
+    is_public: bool = False
+    ingest_status: str = "completed"
+    ingest_progress: int = 100
+    ingest_stage: str | None = None
+    enabled_question_types: list[str] = Field(default_factory=list)
     settings: WorkspaceBKTSettings
     nodes: list[ConceptNodeRead]
     edges: list[PrerequisiteEdgeRead]

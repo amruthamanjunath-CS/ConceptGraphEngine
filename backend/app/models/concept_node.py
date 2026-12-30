@@ -9,10 +9,12 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, UUIDPrimaryKeyMixin, utc_now
+from app.models.source_chunk import concept_node_chunks
 
 if TYPE_CHECKING:
     from app.models.diagnostic_question import DiagnosticQuestion
     from app.models.prerequisite_edge import PrerequisiteEdge
+    from app.models.source_chunk import SourceChunk
     from app.models.user_mastery import UserMastery
     from app.models.workspace import Workspace
 
@@ -34,6 +36,13 @@ class ConceptNode(UUIDPrimaryKeyMixin, Base):
     concept_key: Mapped[str] = mapped_column(String(128), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    notes_markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pack_status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="queued",
+        server_default="queued",
+    )
     metadata_json: Mapped[dict[str, Any]] = mapped_column(
         JSON().with_variant(JSONB(), "postgresql"),
         nullable=False,
@@ -64,4 +73,8 @@ class ConceptNode(UUIDPrimaryKeyMixin, Base):
     diagnostic_questions: Mapped[list["DiagnosticQuestion"]] = relationship(
         back_populates="node",
         cascade="all, delete-orphan",
+    )
+    source_chunks: Mapped[list["SourceChunk"]] = relationship(
+        secondary=concept_node_chunks,
+        back_populates="concept_nodes",
     )

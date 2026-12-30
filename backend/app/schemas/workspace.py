@@ -45,6 +45,12 @@ class WorkspaceBKTSettingsOverride(BaseModel):
         return defaults.model_copy(update=updates)
 
 
+class WorkspaceSettingsUpdateRequest(WorkspaceBKTSettingsOverride):
+    """Partial update payload for PATCH /api/workspaces/{id}/settings."""
+
+    is_public: bool | None = None
+
+
 class RemovedEdgeInfo(BaseModel):
     """Audit record describing an edge dropped during DAG enforcement."""
 
@@ -62,8 +68,127 @@ class WorkspaceIngestResponse(BaseModel):
     workspace_id: UUID
     title: str
     source_filename: str
-    node_count: int
-    edge_count: int
+    is_public: bool = False
+    content_hash: str | None = None
+    reused_existing: bool = False
+    ingest_status: str = "completed"
+    ingest_progress: int = 100
+    ingest_stage: str | None = None
+    enabled_question_types: list[str] = Field(default_factory=list)
+    node_count: int = 0
+    edge_count: int = 0
+    chunk_count: int = 0
     dropped_edges: list[RemovedEdgeInfo] = Field(default_factory=list)
     settings: WorkspaceBKTSettings
     created_at: datetime
+
+
+class NodePackStatusRead(BaseModel):
+    """Compact per-node study pack build status for ingest-status polling."""
+
+    node_id: UUID
+    concept_key: str
+    pack_status: str
+    pack_error: str | None = None
+    question_counts_by_type: dict[str, int] = Field(default_factory=dict)
+    total_questions: int = 0
+
+
+class WorkspaceIngestStatusResponse(BaseModel):
+    """Response returned by GET /api/workspaces/{id}/ingest-status."""
+
+    workspace_id: UUID
+    title: str
+    ingest_status: str
+    ingest_progress: int
+    ingest_stage: str | None = None
+    ingest_error: str | None = None
+    enabled_question_types: list[str] = Field(default_factory=list)
+    node_count: int = 0
+    edge_count: int = 0
+    ready_node_count: int = 0
+    building_node_count: int = 0
+    queued_node_count: int = 0
+    failed_node_count: int = 0
+    total_question_count: int = 0
+    nodes: list[NodePackStatusRead] = Field(default_factory=list)
+
+
+class WorkspaceSummary(BaseModel):
+    """Summary metadata for a persisted workspace returned by list endpoints."""
+
+    workspace_id: UUID
+    title: str
+    source_filename: str
+    is_public: bool = False
+    ingest_status: str = "completed"
+    ingest_progress: int = 100
+    enabled_question_types: list[str] = Field(default_factory=list)
+    node_count: int
+    edge_count: int
+    settings: WorkspaceBKTSettings
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkspaceListResponse(BaseModel):
+    """Response returned by GET /api/workspaces."""
+
+    workspaces: list[WorkspaceSummary] = Field(default_factory=list)
+
+
+class PublicWorkspaceSummary(BaseModel):
+    """Safe, read-only summary for a public showcase workspace."""
+
+    workspace_id: UUID
+    title: str
+    node_count: int
+    edge_count: int
+    cached_question_count: int = 0
+    settings: WorkspaceBKTSettings
+    created_at: datetime
+    updated_at: datetime
+
+
+class PublicWorkspaceListResponse(BaseModel):
+    """Response returned by GET /api/public/workspaces."""
+
+    workspaces: list[PublicWorkspaceSummary] = Field(default_factory=list)
+
+
+class NodeMasteryRead(BaseModel):
+    """Per-concept mastery state for a user within a workspace."""
+
+    node_id: UUID
+    concept_key: str
+    name: str
+    p_mastery: float
+    attempts: int
+    correct_attempts: int
+    mastered: bool
+    last_practiced_at: datetime | None = None
+
+
+class WorkspaceMasteryResponse(BaseModel):
+    """Response returned by GET /api/workspaces/{id}/mastery."""
+
+    workspace_id: UUID
+    user_id: str
+    settings: WorkspaceBKTSettings
+    nodes: list[NodeMasteryRead] = Field(default_factory=list)
+
+
+class WorkspaceSettingsUpdateResponse(BaseModel):
+    """Response returned by PATCH /api/workspaces/{id}/settings."""
+
+    workspace_id: UUID
+    is_public: bool = False
+    settings: WorkspaceBKTSettings
+    updated_at: datetime
+
+
+class WorkspaceDeleteResponse(BaseModel):
+    """Response returned by DELETE /api/workspaces/{id}."""
+
+    workspace_id: UUID
+    deleted: bool = True

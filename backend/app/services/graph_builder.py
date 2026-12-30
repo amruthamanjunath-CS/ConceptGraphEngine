@@ -1,19 +1,33 @@
-"""Syllabus PDF parsing, NetworkX DAG cycle resolution, and Postgres persistence."""
+"""Syllabus PDF parsing, source chunking, SHA-256 dedup, DAG enforcement, and Postgres persistence."""
 
+from dataclasses import dataclass
+import hashlib
+import logging
+import re
 from uuid import UUID
 
 import networkx as nx
 import pymupdf
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from app.core.config import Settings
 from app.core.llm import LLMProvider
+from app.models.base import utc_now
 from app.models.concept_node import ConceptNode
+from app.models.diagnostic_question import DiagnosticQuestion
 from app.models.prerequisite_edge import PrerequisiteEdge
+from app.models.source_chunk import SourceChunk
+from app.models.user_mastery import UserMastery
 from app.models.workspace import Workspace
 from app.models.workspace_settings import WorkspaceSettings
+from app.schemas.diagnostic import (
+    DemoQuestionItem,
+    DemoQuestionRequest,
+    DemoQuestionResponse,
+    SUPPORTED_QUESTION_TYPES,
+)
 from app.schemas.graph import (
     ConceptNodePayload,
     ConceptNodeRead,
@@ -23,13 +37,42 @@ from app.schemas.graph import (
     SyllabusGraphPayload,
 )
 from app.schemas.workspace import (
+    NodeMasteryRead,
+    NodePackStatusRead,
+    PublicWorkspaceListResponse,
+    PublicWorkspaceSummary,
     RemovedEdgeInfo,
     WorkspaceBKTSettings,
     WorkspaceBKTSettingsOverride,
+    WorkspaceDeleteResponse,
     WorkspaceIngestResponse,
+    WorkspaceIngestStatusResponse,
+    WorkspaceListResponse,
+    WorkspaceMasteryResponse,
+    WorkspaceSettingsUpdateRequest,
+    WorkspaceSettingsUpdateResponse,
+    WorkspaceSummary,
 )
 
 EXTRACT_GRAPH_PROMPT_NAME = "extract_graph"
+
+logger = logging.getLogger(__name__)
+
+_HEADING_PATTERN = re.compile(
+    r"^(?:(?:module|unit|chapter|section|week|part)\s+[\dIVXivx]+[:.\-–\s]*.*|\d+(?:\.\d+)*\s+[A-Z].{2,80})$",
+    re.IGNORECASE,
+)
+_WORD_PATTERN = re.compile(r"[a-z0-9]{3,}")
+
+
+@dataclass(frozen=True)
+class ExtractedChunk:
+    """In-memory representation of a page-range chunk extracted from a PDF."""
+
+    chunk_index: int
+    page_range: str
+    content_text: str
+    module_hint: str | None
 
 
 class SyllabusExtractionError(Exception):
@@ -38,6 +81,39 @@ class SyllabusExtractionError(Exception):
 
 class WorkspaceNotFoundError(Exception):
     """Raised when a requested workspace ID does not exist."""
+
+
+def compute_content_hash(pdf_bytes: bytes) -> str:
+    """Compute the SHA-256 hex digest of raw uploaded PDF bytes."""
+    return hashlib.sha256(pdf_bytes).hexdigest()
+
+
+def resolve_workspace_bkt_settings(workspace: Workspace) -> WorkspaceBKTSettings:
+    """Resolve WorkspaceBKTSettings from workspace_settings row with JSONB fallback."""
+    if workspace.bkt_settings_row is not None:
+        row = workspace.bkt_settings_row
+        return WorkspaceBKTSettings(
+            p_init=row.p_init,
+            p_transit=row.p_transit,
+            p_slip=row.p_slip,
+            p_guess=row.p_guess,
+            mastery_threshold=row.mastery_threshold,
+        )
+    return WorkspaceBKTSettings.model_validate(workspace.settings)
+
+
+def _format_page_range(start_page: int, end_page: int) -> str:
+    if start_page == end_page:
+        return f"p. {start_page}"
+    return f"pp. {start_page}-{end_page}"
+
+
+def _detect_module_hint(text: str) -> str | None:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if 3 <= len(stripped) <= 120 and _HEADING_PATTERN.match(stripped):
+            return stripped[:255]
+    return None
 
 
 def extract_text_from_pdf(pdf_bytes: bytes, max_bytes: int) -> str:
@@ -67,6 +143,259 @@ def extract_text_from_pdf(pdf_bytes: bytes, max_bytes: int) -> str:
     if not extracted:
         raise SyllabusExtractionError("Uploaded PDF contains no extractable text.")
     return extracted
+
+
+def extract_source_chunks_from_pdf(
+    pdf_bytes: bytes,
+    max_bytes: int,
+    max_chunk_chars: int = 4000,
+) -> list[ExtractedChunk]:
+    """Extract indexed, page-range tagged chunks from a PDF using PyMuPDF."""
+    if not pdf_bytes:
+        raise SyllabusExtractionError("Uploaded PDF file is empty.")
+    if len(pdf_bytes) > max_bytes:
+        raise SyllabusExtractionError(
+            f"Uploaded PDF exceeds maximum allowed size of {max_bytes} bytes."
+        )
+
+    try:
+        document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise SyllabusExtractionError("Invalid or corrupted PDF file.") from exc
+
+    page_entries: list[tuple[int, str]] = []
+    try:
+        for idx, page in enumerate(document, start=1):
+            page_text = page.get_text("text").strip()
+            if page_text:
+                page_entries.append((idx, page_text))
+    finally:
+        document.close()
+
+    if not page_entries:
+        raise SyllabusExtractionError("Uploaded PDF contains no extractable text.")
+
+    chunks: list[ExtractedChunk] = []
+    buffer_texts: list[str] = []
+    buffer_len = 0
+    start_page = page_entries[0][0]
+    end_page = start_page
+    last_hint: str | None = None
+
+    def _flush() -> None:
+        nonlocal buffer_texts, buffer_len, last_hint
+        if not buffer_texts:
+            return
+        combined = "\n\n".join(buffer_texts).strip()
+        detected = _detect_module_hint(combined) or last_hint
+        if detected:
+            last_hint = detected
+        chunks.append(
+            ExtractedChunk(
+                chunk_index=len(chunks),
+                page_range=_format_page_range(start_page, end_page),
+                content_text=combined,
+                module_hint=detected,
+            )
+        )
+        buffer_texts = []
+        buffer_len = 0
+
+    for page_num, page_text in page_entries:
+        if len(page_text) > max_chunk_chars:
+            if buffer_texts:
+                _flush()
+            # Split oversized single page cleanly on paragraph boundaries when possible
+            offset = 0
+            while offset < len(page_text):
+                slice_end = min(len(page_text), offset + max_chunk_chars)
+                segment = page_text[offset:slice_end].strip()
+                if segment:
+                    detected = _detect_module_hint(segment) or last_hint
+                    if detected:
+                        last_hint = detected
+                    chunks.append(
+                        ExtractedChunk(
+                            chunk_index=len(chunks),
+                            page_range=_format_page_range(page_num, page_num),
+                            content_text=segment,
+                            module_hint=detected,
+                        )
+                    )
+                offset = slice_end
+            start_page = page_num
+            end_page = page_num
+            continue
+
+        if buffer_texts and buffer_len + len(page_text) + 2 > max_chunk_chars:
+            _flush()
+            start_page = page_num
+
+        if not buffer_texts:
+            start_page = page_num
+        end_page = page_num
+        buffer_texts.append(page_text)
+        buffer_len += len(page_text) + 2
+
+    _flush()
+    return chunks
+
+
+def format_chunks_for_extraction(chunks: list[SourceChunk] | list[ExtractedChunk]) -> str:
+    """Render indexed chunks with headers for the deterministic extract_graph prompt."""
+    blocks: list[str] = []
+    for chunk in chunks:
+        hint = f" | {chunk.module_hint}" if chunk.module_hint else ""
+        blocks.append(
+            f"[Chunk {chunk.chunk_index} | {chunk.page_range}{hint}]\n{chunk.content_text}"
+        )
+    return "\n\n".join(blocks)
+
+
+def _select_chunks_for_node(
+    node_payload: ConceptNodePayload,
+    chunk_by_index: dict[int, SourceChunk],
+    all_chunks: list[SourceChunk],
+) -> list[SourceChunk]:
+    """Resolve LLM chunk indices to SourceChunk rows, falling back to lexical overlap."""
+    chosen: list[SourceChunk] = []
+    seen_ids: set[UUID] = set()
+    for idx in node_payload.source_chunk_indices:
+        chunk = chunk_by_index.get(idx)
+        if chunk is not None and chunk.id not in seen_ids:
+            seen_ids.add(chunk.id)
+            chosen.append(chunk)
+
+    if chosen:
+        return chosen
+    if not all_chunks:
+        return []
+    if len(all_chunks) <= 2:
+        return list(all_chunks)
+
+    # Deterministic lexical overlap fallback
+    query_terms = set(
+        _WORD_PATTERN.findall(
+            f"{node_payload.name} {node_payload.concept_key.replace('_', ' ')} "
+            f"{node_payload.description} {' '.join(node_payload.tags)}".casefold()
+        )
+    )
+    if not query_terms:
+        return [all_chunks[0]]
+
+    scored: list[tuple[int, int, SourceChunk]] = []
+    for chunk in all_chunks:
+        chunk_terms = set(_WORD_PATTERN.findall(chunk.content_text.casefold()))
+        overlap = len(query_terms & chunk_terms)
+        scored.append((overlap, -chunk.chunk_index, chunk))
+    scored.sort(reverse=True)
+    top_matches = [item[2] for item in scored if item[0] > 0][:3]
+    return top_matches if top_matches else [all_chunks[0]]
+
+
+def ensure_all_chunks_mapped(
+    workspace_id: UUID,
+    chunks: list[SourceChunk],
+    nodes: list[ConceptNode],
+) -> list[int]:
+    """Guarantee every PDF SourceChunk is assigned to at least one ConceptNode.
+
+    Logs a warning for each unmapped chunk and attaches it deterministically to the
+    best-matching node (lexical overlap, tie-broken by nearest mapped chunk index).
+    Returns the list of chunk_index values that were recovered.
+    """
+    if not chunks or not nodes:
+        if chunks and not nodes:
+            logger.warning(
+                "Workspace %s has %d source chunk(s) but 0 concept nodes to map them to.",
+                workspace_id,
+                len(chunks),
+            )
+        return []
+
+    mapped_chunk_ids: set[UUID] = set()
+    for node in nodes:
+        for chunk in node.source_chunks:
+            mapped_chunk_ids.add(chunk.id)
+
+    unmapped = [
+        chunk
+        for chunk in sorted(chunks, key=lambda c: c.chunk_index)
+        if chunk.id not in mapped_chunk_ids
+    ]
+    if not unmapped:
+        logger.info(
+            "Chunk mapping sanity check passed workspace=%s total_chunks=%d unmapped=0",
+            workspace_id,
+            len(chunks),
+        )
+        return []
+
+    # Precompute node lexical terms once for deterministic scoring
+    node_terms: dict[UUID, set[str]] = {}
+    for node in nodes:
+        meta = node.metadata_json or {}
+        raw_tags = meta.get("tags")
+        tags_text = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, list) else ""
+        module_text = str(meta.get("module") or "")
+        text = (
+            f"{node.name} {node.concept_key.replace('_', ' ')} "
+            f"{node.description or ''} {tags_text} {module_text}"
+        ).casefold()
+        node_terms[node.id] = set(_WORD_PATTERN.findall(text))
+
+    fallback_distance = len(chunks) + 1
+    recovered_indices: list[int] = []
+    for chunk in unmapped:
+        logger.warning(
+            "Unmapped source_chunk detected workspace=%s chunk_index=%d page_range=%s module_hint=%r; attaching to nearest relevant node.",
+            workspace_id,
+            chunk.chunk_index,
+            chunk.page_range,
+            chunk.module_hint,
+        )
+        chunk_text = f"{chunk.module_hint or ''} {chunk.content_text}".casefold()
+        chunk_terms = set(_WORD_PATTERN.findall(chunk_text))
+
+        best_node: ConceptNode | None = None
+        best_score: tuple[int, int, int] | None = None
+        for order_idx, node in enumerate(nodes):
+            overlap = len(chunk_terms & node_terms[node.id])
+            if node.source_chunks:
+                min_dist = min(
+                    abs(chunk.chunk_index - existing.chunk_index)
+                    for existing in node.source_chunks
+                )
+            else:
+                min_dist = fallback_distance
+            score = (overlap, -min_dist, -order_idx)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_node = node
+
+        if best_node is not None:
+            if all(existing.id != chunk.id for existing in best_node.source_chunks):
+                best_node.source_chunks.append(chunk)
+            mapped_chunk_ids.add(chunk.id)
+            recovered_indices.append(chunk.chunk_index)
+            logger.info(
+                "Attached unmapped chunk_index=%d (%s) to node=%s (%s) in workspace=%s",
+                chunk.chunk_index,
+                chunk.page_range,
+                best_node.concept_key,
+                best_node.name,
+                workspace_id,
+            )
+
+    remaining = sum(1 for chunk in chunks if chunk.id not in mapped_chunk_ids)
+    logger.info(
+        "Chunk mapping sanity check complete workspace=%s total_chunks=%d recovered=%d remaining_unmapped=%d",
+        workspace_id,
+        len(chunks),
+        len(recovered_indices),
+        remaining,
+    )
+    return recovered_indices
 
 
 def enforce_dag(
@@ -173,36 +502,285 @@ def enforce_dag(
     return clean_payload, dropped_edges
 
 
-async def ingest_syllabus(
+def _normalize_enabled_formats(
+    enabled_question_types: list[str] | None,
+    settings: Settings,
+) -> list[str]:
+    if not enabled_question_types:
+        return list(settings.default_enabled_question_types)
+    valid_set = set(SUPPORTED_QUESTION_TYPES)
+    deduped: list[str] = []
+    for fmt in enabled_question_types:
+        norm = fmt.strip().lower()
+        if norm in valid_set and norm not in deduped:
+            deduped.append(norm)
+    return deduped if deduped else list(settings.default_enabled_question_types)
+
+
+async def _find_completed_workspace_by_hash(
     session: AsyncSession,
-    llm_provider: LLMProvider,
+    content_hash: str,
+    owner_id: UUID | None,
+) -> tuple[Workspace | None, bool]:
+    """Return (workspace, is_same_owner) for a completed workspace matching content_hash."""
+    load_opts = (
+        selectinload(Workspace.bkt_settings_row),
+        selectinload(Workspace.concept_nodes).selectinload(ConceptNode.source_chunks),
+        selectinload(Workspace.prerequisite_edges),
+        selectinload(Workspace.source_chunks),
+    )
+    if owner_id is not None:
+        own_stmt = (
+            select(Workspace)
+            .where(
+                Workspace.content_hash == content_hash,
+                Workspace.owner_id == owner_id,
+                Workspace.ingest_status == "completed",
+            )
+            .options(*load_opts)
+            .order_by(Workspace.created_at.desc())
+        )
+        own_match = (await session.execute(own_stmt)).scalars().first()
+        if own_match is not None:
+            return own_match, True
+
+    public_stmt = (
+        select(Workspace)
+        .where(
+            Workspace.content_hash == content_hash,
+            Workspace.is_public.is_(True),
+            Workspace.ingest_status == "completed",
+        )
+        .options(*load_opts)
+        .order_by(Workspace.created_at.desc())
+    )
+    public_match = (await session.execute(public_stmt)).scalars().first()
+    if public_match is not None:
+        return public_match, False
+    return None, False
+
+
+async def _clone_canonical_workspace(
+    session: AsyncSession,
+    source: Workspace,
+    new_owner_id: UUID | None,
+    filename: str,
+    title_override: str | None,
+    bkt_settings: WorkspaceBKTSettings,
+    enabled_formats: list[str],
+) -> WorkspaceIngestResponse:
+    """Clone a completed canonical public workspace into an owned workspace (0 LLM calls)."""
+    resolved_title = (
+        title_override.strip() if title_override and title_override.strip() else source.title
+    )
+    new_ws = Workspace(
+        owner_id=new_owner_id,
+        title=resolved_title,
+        source_filename=filename,
+        content_hash=source.content_hash,
+        ingest_status="completed",
+        ingest_progress=100,
+        ingest_stage="Reused canonical roadmap",
+        enabled_question_types=list(source.enabled_question_types or enabled_formats),
+        is_public=False,
+        settings=bkt_settings.model_dump(),
+    )
+    session.add(new_ws)
+    await session.flush()
+
+    session.add(
+        WorkspaceSettings(
+            workspace_id=new_ws.id,
+            p_init=bkt_settings.p_init,
+            p_transit=bkt_settings.p_transit,
+            p_slip=bkt_settings.p_slip,
+            p_guess=bkt_settings.p_guess,
+            mastery_threshold=bkt_settings.mastery_threshold,
+        )
+    )
+
+    old_chunk_to_new: dict[UUID, SourceChunk] = {}
+    for src_chunk in sorted(source.source_chunks, key=lambda c: c.chunk_index):
+        cloned_chunk = SourceChunk(
+            workspace_id=new_ws.id,
+            chunk_index=src_chunk.chunk_index,
+            page_range=src_chunk.page_range,
+            content_text=src_chunk.content_text,
+            module_hint=src_chunk.module_hint,
+        )
+        session.add(cloned_chunk)
+        old_chunk_to_new[src_chunk.id] = cloned_chunk
+    await session.flush()
+
+    old_node_to_new: dict[UUID, ConceptNode] = {}
+    for src_node in source.concept_nodes:
+        cloned_node = ConceptNode(
+            workspace_id=new_ws.id,
+            concept_key=src_node.concept_key,
+            name=src_node.name,
+            description=src_node.description,
+            notes_markdown=src_node.notes_markdown,
+            pack_status=src_node.pack_status,
+            metadata_json=dict(src_node.metadata_json or {}),
+        )
+        cloned_node.source_chunks = [
+            old_chunk_to_new[c.id]
+            for c in src_node.source_chunks
+            if c.id in old_chunk_to_new
+        ]
+        session.add(cloned_node)
+        old_node_to_new[src_node.id] = cloned_node
+    await session.flush()
+
+    for src_edge in source.prerequisite_edges:
+        if src_edge.source_node_id in old_node_to_new and src_edge.target_node_id in old_node_to_new:
+            session.add(
+                PrerequisiteEdge(
+                    workspace_id=new_ws.id,
+                    source_node_id=old_node_to_new[src_edge.source_node_id].id,
+                    target_node_id=old_node_to_new[src_edge.target_node_id].id,
+                    weight=src_edge.weight,
+                    rationale=src_edge.rationale,
+                )
+            )
+
+    # Clone study_pack / on_demand template questions for the new owner
+    template_q_rows = (
+        await session.execute(
+            select(DiagnosticQuestion).where(
+                DiagnosticQuestion.workspace_id == source.id,
+                DiagnosticQuestion.origin.in_(["study_pack", "on_demand"]),
+            )
+        )
+    ).scalars().all()
+    new_user_str = str(new_owner_id) if new_owner_id is not None else "canonical"
+    for q in template_q_rows:
+        target_new_node = old_node_to_new.get(q.node_id)
+        if target_new_node is None:
+            continue
+        session.add(
+            DiagnosticQuestion(
+                workspace_id=new_ws.id,
+                node_id=target_new_node.id,
+                user_id=new_user_str,
+                question_type=q.question_type,
+                question_text=q.question_text,
+                options=list(q.options or []),
+                correct_answer=q.correct_answer,
+                accepted_answers=list(q.accepted_answers or []),
+                required_keywords=list(q.required_keywords or []),
+                model_answer=q.model_answer,
+                source_page_range=q.source_page_range,
+                origin="study_pack",
+                micro_explanation=q.micro_explanation,
+            )
+        )
+
+    await session.commit()
+    await session.refresh(new_ws)
+
+    return WorkspaceIngestResponse(
+        workspace_id=new_ws.id,
+        title=new_ws.title,
+        source_filename=new_ws.source_filename,
+        is_public=new_ws.is_public,
+        content_hash=new_ws.content_hash,
+        reused_existing=True,
+        ingest_status=new_ws.ingest_status,
+        ingest_progress=new_ws.ingest_progress,
+        ingest_stage=new_ws.ingest_stage,
+        enabled_question_types=list(new_ws.enabled_question_types or []),
+        node_count=len(old_node_to_new),
+        edge_count=len(source.prerequisite_edges),
+        chunk_count=len(old_chunk_to_new),
+        dropped_edges=[],
+        settings=bkt_settings,
+        created_at=new_ws.created_at,
+    )
+
+
+async def prepare_async_ingest(
+    session: AsyncSession,
     settings: Settings,
     pdf_bytes: bytes,
     filename: str,
     title_override: str | None = None,
     bkt_overrides: WorkspaceBKTSettingsOverride | None = None,
-) -> WorkspaceIngestResponse:
-    """Parse PDF syllabus, extract concept graph via LLM, enforce DAG, and persist to DB."""
-    syllabus_text = extract_text_from_pdf(pdf_bytes, max_bytes=settings.max_pdf_upload_bytes)
-    title_hint = title_override.strip() if title_override and title_override.strip() else filename
+    enabled_question_types: list[str] | None = None,
+    owner_id: UUID | None = None,
+) -> tuple[WorkspaceIngestResponse, bool]:
+    """Check SHA-256 dedup or create a processing workspace with source_chunks.
 
-    raw_payload = await llm_provider.generate_structured(
-        prompt_name=EXTRACT_GRAPH_PROMPT_NAME,
-        context={"syllabus_text": syllabus_text, "title_hint": title_hint},
-        response_model=SyllabusGraphPayload,
+    Returns (response, needs_background_worker).
+    """
+    extracted_chunks = extract_source_chunks_from_pdf(
+        pdf_bytes,
+        max_bytes=settings.max_pdf_upload_bytes,
+        max_chunk_chars=settings.source_chunk_max_chars,
     )
-
-    dag_payload, dropped_edges = enforce_dag(raw_payload)
-    resolved_title = title_override.strip() if title_override and title_override.strip() else dag_payload.title
+    content_hash = compute_content_hash(pdf_bytes)
     bkt_settings = (
         bkt_overrides.resolve(settings)
         if bkt_overrides is not None
         else WorkspaceBKTSettings.from_app_settings(settings)
     )
+    formats = _normalize_enabled_formats(enabled_question_types, settings)
+
+    existing_ws, is_same_owner = await _find_completed_workspace_by_hash(
+        session=session,
+        content_hash=content_hash,
+        owner_id=owner_id,
+    )
+    if existing_ws is not None:
+        if is_same_owner:
+            return (
+                WorkspaceIngestResponse(
+                    workspace_id=existing_ws.id,
+                    title=existing_ws.title,
+                    source_filename=existing_ws.source_filename,
+                    is_public=existing_ws.is_public,
+                    content_hash=existing_ws.content_hash,
+                    reused_existing=True,
+                    ingest_status=existing_ws.ingest_status,
+                    ingest_progress=existing_ws.ingest_progress,
+                    ingest_stage=existing_ws.ingest_stage or "Reused existing workspace",
+                    enabled_question_types=list(existing_ws.enabled_question_types or formats),
+                    node_count=len(existing_ws.concept_nodes),
+                    edge_count=len(existing_ws.prerequisite_edges),
+                    chunk_count=len(existing_ws.source_chunks),
+                    dropped_edges=[],
+                    settings=resolve_workspace_bkt_settings(existing_ws),
+                    created_at=existing_ws.created_at,
+                ),
+                False,
+            )
+        cloned_resp = await _clone_canonical_workspace(
+            session=session,
+            source=existing_ws,
+            new_owner_id=owner_id,
+            filename=filename,
+            title_override=title_override,
+            bkt_settings=bkt_settings,
+            enabled_formats=formats,
+        )
+        return cloned_resp, False
+
+    resolved_title = (
+        title_override.strip()
+        if title_override and title_override.strip()
+        else filename.rsplit(".", 1)[0].replace("_", " ").replace("-", " ").strip() or filename
+    )
 
     workspace = Workspace(
-        title=resolved_title,
+        owner_id=owner_id,
+        title=resolved_title[:255],
         source_filename=filename,
+        content_hash=content_hash,
+        ingest_status="processing",
+        ingest_progress=10,
+        ingest_stage="Extracting concept graph",
+        ingest_error=None,
+        enabled_question_types=formats,
         settings=bkt_settings.model_dump(),
     )
     session.add(workspace)
@@ -219,6 +797,252 @@ async def ingest_syllabus(
         )
     )
 
+    for chunk in extracted_chunks:
+        session.add(
+            SourceChunk(
+                workspace_id=workspace.id,
+                chunk_index=chunk.chunk_index,
+                page_range=chunk.page_range,
+                content_text=chunk.content_text,
+                module_hint=chunk.module_hint,
+            )
+        )
+
+    await session.commit()
+    await session.refresh(workspace)
+
+    return (
+        WorkspaceIngestResponse(
+            workspace_id=workspace.id,
+            title=workspace.title,
+            source_filename=workspace.source_filename,
+            is_public=workspace.is_public,
+            content_hash=workspace.content_hash,
+            reused_existing=False,
+            ingest_status="processing",
+            ingest_progress=10,
+            ingest_stage="Extracting concept graph",
+            enabled_question_types=formats,
+            node_count=0,
+            edge_count=0,
+            chunk_count=len(extracted_chunks),
+            dropped_edges=[],
+            settings=bkt_settings,
+            created_at=workspace.created_at,
+        ),
+        True,
+    )
+
+
+async def run_async_ingest_pipeline(
+    session_factory: async_sessionmaker[AsyncSession],
+    llm_provider: LLMProvider,
+    settings: Settings,
+    workspace_id: UUID,
+    title_override: str | None = None,
+) -> None:
+    """Background worker: Stage 1 deterministic DAG extraction -> Stage 2 parallel study packs."""
+    from app.services.study_pack import run_workspace_study_pack_pool
+
+    ordered_node_ids: list[UUID] = []
+    enabled_formats: list[str] = list(settings.default_enabled_question_types)
+
+    try:
+        async with session_factory() as session:
+            ws_stmt = (
+                select(Workspace)
+                .where(Workspace.id == workspace_id)
+                .options(selectinload(Workspace.source_chunks))
+            )
+            workspace = (await session.execute(ws_stmt)).scalar_one_or_none()
+            if workspace is None:
+                return
+
+            chunks = sorted(workspace.source_chunks, key=lambda c: c.chunk_index)
+            chunk_by_index = {c.chunk_index: c for c in chunks}
+            enabled_formats = list(
+                workspace.enabled_question_types or settings.default_enabled_question_types
+            )
+            title_hint = (
+                title_override.strip()
+                if title_override and title_override.strip()
+                else workspace.title
+            )
+            syllabus_text = format_chunks_for_extraction(chunks)
+
+            workspace.ingest_status = "processing"
+            workspace.ingest_progress = 15
+            workspace.ingest_stage = "Extracting concept graph"
+            await session.commit()
+
+            raw_payload = await llm_provider.generate_structured(
+                prompt_name=EXTRACT_GRAPH_PROMPT_NAME,
+                context={"syllabus_text": syllabus_text, "title_hint": title_hint},
+                response_model=SyllabusGraphPayload,
+                temperature=settings.gemini_extraction_temperature,
+            )
+
+            dag_payload, _dropped_edges = enforce_dag(raw_payload)
+            if not (title_override and title_override.strip()):
+                workspace.title = dag_payload.title[:255]
+
+            key_to_node: dict[str, ConceptNode] = {}
+            for node_payload in dag_payload.nodes:
+                metadata: dict[str, object] = {}
+                if node_payload.difficulty_tier is not None:
+                    metadata["difficulty_tier"] = node_payload.difficulty_tier
+                if node_payload.tags:
+                    metadata["tags"] = node_payload.tags
+                if node_payload.module_hint:
+                    metadata["module"] = node_payload.module_hint
+
+                node = ConceptNode(
+                    workspace_id=workspace.id,
+                    concept_key=node_payload.concept_key,
+                    name=node_payload.name,
+                    description=node_payload.description,
+                    pack_status="queued",
+                    metadata_json=metadata,
+                )
+                node.source_chunks = _select_chunks_for_node(
+                    node_payload=node_payload,
+                    chunk_by_index=chunk_by_index,
+                    all_chunks=chunks,
+                )
+                session.add(node)
+                key_to_node[node_payload.concept_key] = node
+
+            ensure_all_chunks_mapped(
+                workspace_id=workspace.id,
+                chunks=chunks,
+                nodes=list(key_to_node.values()),
+            )
+            await session.flush()
+
+            dag = nx.DiGraph()
+            for key in key_to_node:
+                dag.add_node(key)
+            for edge_payload in dag_payload.edges:
+                session.add(
+                    PrerequisiteEdge(
+                        workspace_id=workspace.id,
+                        source_node_id=key_to_node[edge_payload.source_key].id,
+                        target_node_id=key_to_node[edge_payload.target_key].id,
+                        weight=edge_payload.weight,
+                        rationale=edge_payload.rationale,
+                    )
+                )
+                dag.add_edge(edge_payload.source_key, edge_payload.target_key)
+
+            topo_keys = list(nx.topological_sort(dag))
+            ordered_node_ids = [key_to_node[k].id for k in topo_keys]
+
+            workspace.ingest_progress = 30
+            workspace.ingest_stage = f"Building study packs (0/{len(ordered_node_ids)})"
+            workspace.updated_at = utc_now()
+            await session.commit()
+    except Exception as exc:
+        logger.exception("Stage 1 ingestion failed for workspace=%s", workspace_id)
+        async with session_factory() as fail_session:
+            ws = await fail_session.get(Workspace, workspace_id)
+            if ws is not None:
+                ws.ingest_status = "failed"
+                ws.ingest_stage = "Failed"
+                ws.ingest_error = str(exc)
+                ws.updated_at = utc_now()
+                await fail_session.commit()
+        return
+
+    # Stage 2: Parallel study pack pool (topological order, foundations first)
+    await run_workspace_study_pack_pool(
+        session_factory=session_factory,
+        llm_provider=llm_provider,
+        settings=settings,
+        workspace_id=workspace_id,
+        ordered_node_ids=ordered_node_ids,
+        requested_formats=enabled_formats,
+    )
+
+
+async def ingest_syllabus(
+    session: AsyncSession,
+    llm_provider: LLMProvider,
+    settings: Settings,
+    pdf_bytes: bytes,
+    filename: str,
+    title_override: str | None = None,
+    bkt_overrides: WorkspaceBKTSettingsOverride | None = None,
+    owner_id: UUID | None = None,
+    enabled_question_types: list[str] | None = None,
+) -> WorkspaceIngestResponse:
+    """Synchronous syllabus ingest helper (extract chunks, DAG with temp=0.0, persist)."""
+    extracted_chunks = extract_source_chunks_from_pdf(
+        pdf_bytes,
+        max_bytes=settings.max_pdf_upload_bytes,
+        max_chunk_chars=settings.source_chunk_max_chars,
+    )
+    content_hash = compute_content_hash(pdf_bytes)
+    title_hint = title_override.strip() if title_override and title_override.strip() else filename
+    syllabus_text = format_chunks_for_extraction(extracted_chunks)
+
+    raw_payload = await llm_provider.generate_structured(
+        prompt_name=EXTRACT_GRAPH_PROMPT_NAME,
+        context={"syllabus_text": syllabus_text, "title_hint": title_hint},
+        response_model=SyllabusGraphPayload,
+        temperature=settings.gemini_extraction_temperature,
+    )
+
+    dag_payload, dropped_edges = enforce_dag(raw_payload)
+    resolved_title = (
+        title_override.strip() if title_override and title_override.strip() else dag_payload.title
+    )
+    bkt_settings = (
+        bkt_overrides.resolve(settings)
+        if bkt_overrides is not None
+        else WorkspaceBKTSettings.from_app_settings(settings)
+    )
+    formats = _normalize_enabled_formats(enabled_question_types, settings)
+
+    workspace = Workspace(
+        owner_id=owner_id,
+        title=resolved_title,
+        source_filename=filename,
+        content_hash=content_hash,
+        ingest_status="completed",
+        ingest_progress=100,
+        ingest_stage="Completed",
+        enabled_question_types=formats,
+        settings=bkt_settings.model_dump(),
+    )
+    session.add(workspace)
+    await session.flush()
+
+    session.add(
+        WorkspaceSettings(
+            workspace_id=workspace.id,
+            p_init=bkt_settings.p_init,
+            p_transit=bkt_settings.p_transit,
+            p_slip=bkt_settings.p_slip,
+            p_guess=bkt_settings.p_guess,
+            mastery_threshold=bkt_settings.mastery_threshold,
+        )
+    )
+
+    chunk_rows: list[SourceChunk] = []
+    chunk_by_index: dict[int, SourceChunk] = {}
+    for ch in extracted_chunks:
+        row = SourceChunk(
+            workspace_id=workspace.id,
+            chunk_index=ch.chunk_index,
+            page_range=ch.page_range,
+            content_text=ch.content_text,
+            module_hint=ch.module_hint,
+        )
+        session.add(row)
+        chunk_rows.append(row)
+        chunk_by_index[ch.chunk_index] = row
+    await session.flush()
+
     key_to_node: dict[str, ConceptNode] = {}
     for node_payload in dag_payload.nodes:
         metadata: dict[str, object] = {}
@@ -226,28 +1050,42 @@ async def ingest_syllabus(
             metadata["difficulty_tier"] = node_payload.difficulty_tier
         if node_payload.tags:
             metadata["tags"] = node_payload.tags
+        if node_payload.module_hint:
+            metadata["module"] = node_payload.module_hint
 
         node = ConceptNode(
             workspace_id=workspace.id,
             concept_key=node_payload.concept_key,
             name=node_payload.name,
             description=node_payload.description,
+            pack_status="queued",
             metadata_json=metadata,
+        )
+        node.source_chunks = _select_chunks_for_node(
+            node_payload=node_payload,
+            chunk_by_index=chunk_by_index,
+            all_chunks=chunk_rows,
         )
         session.add(node)
         key_to_node[node_payload.concept_key] = node
 
+    ensure_all_chunks_mapped(
+        workspace_id=workspace.id,
+        chunks=chunk_rows,
+        nodes=list(key_to_node.values()),
+    )
     await session.flush()
 
     for edge_payload in dag_payload.edges:
-        edge = PrerequisiteEdge(
-            workspace_id=workspace.id,
-            source_node_id=key_to_node[edge_payload.source_key].id,
-            target_node_id=key_to_node[edge_payload.target_key].id,
-            weight=edge_payload.weight,
-            rationale=edge_payload.rationale,
+        session.add(
+            PrerequisiteEdge(
+                workspace_id=workspace.id,
+                source_node_id=key_to_node[edge_payload.source_key].id,
+                target_node_id=key_to_node[edge_payload.target_key].id,
+                weight=edge_payload.weight,
+                rationale=edge_payload.rationale,
+            )
         )
-        session.add(edge)
 
     await session.commit()
     await session.refresh(workspace)
@@ -256,30 +1094,117 @@ async def ingest_syllabus(
         workspace_id=workspace.id,
         title=workspace.title,
         source_filename=workspace.source_filename,
+        is_public=workspace.is_public,
+        content_hash=workspace.content_hash,
+        reused_existing=False,
+        ingest_status=workspace.ingest_status,
+        ingest_progress=workspace.ingest_progress,
+        ingest_stage=workspace.ingest_stage,
+        enabled_question_types=formats,
         node_count=len(dag_payload.nodes),
         edge_count=len(dag_payload.edges),
+        chunk_count=len(chunk_rows),
         dropped_edges=dropped_edges,
         settings=bkt_settings,
         created_at=workspace.created_at,
     )
 
 
-async def get_workspace_graph(session: AsyncSession, workspace_id: UUID) -> GraphResponse:
-    """Load a persisted workspace concept DAG and compute its topological ordering."""
+async def _load_question_counts_by_node(
+    session: AsyncSession,
+    workspace_id: UUID,
+    user_id: str | None = None,
+) -> dict[UUID, dict[str, int]]:
+    stmt = (
+        select(
+            DiagnosticQuestion.node_id,
+            DiagnosticQuestion.question_type,
+            func.count(DiagnosticQuestion.id),
+        )
+        .where(DiagnosticQuestion.workspace_id == workspace_id)
+        .group_by(DiagnosticQuestion.node_id, DiagnosticQuestion.question_type)
+    )
+    if user_id is not None:
+        stmt = stmt.where(DiagnosticQuestion.user_id == user_id)
+    rows = (await session.execute(stmt)).all()
+    counts: dict[UUID, dict[str, int]] = {}
+    for node_id, q_type, cnt in rows:
+        counts.setdefault(node_id, {})[str(q_type)] = int(cnt)
+    return counts
+
+
+async def get_workspace_ingest_status(
+    session: AsyncSession,
+    workspace_id: UUID,
+    owner_id: UUID | None = None,
+) -> WorkspaceIngestStatusResponse:
+    """Return live ingestion progress and per-node study pack status."""
     stmt = (
         select(Workspace)
         .where(Workspace.id == workspace_id)
         .options(
-            selectinload(Workspace.bkt_settings_row),
             selectinload(Workspace.concept_nodes),
             selectinload(Workspace.prerequisite_edges),
         )
     )
-    result = await session.execute(stmt)
-    workspace = result.scalar_one_or_none()
+    if owner_id is not None:
+        stmt = stmt.where(Workspace.owner_id == owner_id)
+    workspace = (await session.execute(stmt)).scalar_one_or_none()
     if workspace is None:
         raise WorkspaceNotFoundError(f"Workspace {workspace_id} not found.")
 
+    user_filter = str(owner_id) if owner_id is not None else None
+    q_counts = await _load_question_counts_by_node(session, workspace_id, user_id=user_filter)
+
+    ready = building = queued = failed = total_q = 0
+    node_statuses: list[NodePackStatusRead] = []
+    for node in sorted(workspace.concept_nodes, key=lambda n: n.concept_key):
+        if node.pack_status == "ready":
+            ready += 1
+        elif node.pack_status == "building":
+            building += 1
+        elif node.pack_status == "failed":
+            failed += 1
+        else:
+            queued += 1
+        counts_map = q_counts.get(node.id, {})
+        node_total = sum(counts_map.values())
+        total_q += node_total
+        node_statuses.append(
+            NodePackStatusRead(
+                node_id=node.id,
+                concept_key=node.concept_key,
+                pack_status=node.pack_status,
+                pack_error=(node.metadata_json or {}).get("pack_error"),
+                question_counts_by_type=counts_map,
+                total_questions=node_total,
+            )
+        )
+
+    return WorkspaceIngestStatusResponse(
+        workspace_id=workspace.id,
+        title=workspace.title,
+        ingest_status=workspace.ingest_status,
+        ingest_progress=workspace.ingest_progress,
+        ingest_stage=workspace.ingest_stage,
+        ingest_error=workspace.ingest_error,
+        enabled_question_types=list(workspace.enabled_question_types or []),
+        node_count=len(workspace.concept_nodes),
+        edge_count=len(workspace.prerequisite_edges),
+        ready_node_count=ready,
+        building_node_count=building,
+        queued_node_count=queued,
+        failed_node_count=failed,
+        total_question_count=total_q,
+        nodes=node_statuses,
+    )
+
+
+def _serialize_graph_response(
+    workspace: Workspace,
+    q_counts_by_node: dict[UUID, dict[str, int]],
+    hide_filename: bool = False,
+) -> GraphResponse:
     node_id_to_key = {node.id: node.concept_key for node in workspace.concept_nodes}
     ordered_nodes = sorted(workspace.concept_nodes, key=lambda n: n.concept_key)
     ordered_edges = sorted(
@@ -294,25 +1219,38 @@ async def get_workspace_graph(session: AsyncSession, workspace_id: UUID) -> Grap
         dag.add_edge(node_id_to_key[edge.source_node_id], node_id_to_key[edge.target_node_id])
 
     topological_order = list(nx.topological_sort(dag))
+    resolved_settings = resolve_workspace_bkt_settings(workspace)
 
-    resolved_settings = (
-        WorkspaceBKTSettings(
-            p_init=workspace.bkt_settings_row.p_init,
-            p_transit=workspace.bkt_settings_row.p_transit,
-            p_slip=workspace.bkt_settings_row.p_slip,
-            p_guess=workspace.bkt_settings_row.p_guess,
-            mastery_threshold=workspace.bkt_settings_row.mastery_threshold,
+    serialized_nodes = [
+        ConceptNodeRead(
+            id=node.id,
+            concept_key=node.concept_key,
+            name=node.name,
+            description=node.description,
+            notes_markdown=node.notes_markdown,
+            pack_status=node.pack_status,
+            pack_error=(node.metadata_json or {}).get("pack_error"),
+            source_page_ranges=[
+                c.page_range for c in sorted(node.source_chunks, key=lambda ch: ch.chunk_index)
+            ],
+            question_counts_by_type=q_counts_by_node.get(node.id, {}),
+            metadata_json=dict(node.metadata_json or {}),
+            created_at=node.created_at,
         )
-        if workspace.bkt_settings_row is not None
-        else WorkspaceBKTSettings.model_validate(workspace.settings)
-    )
+        for node in ordered_nodes
+    ]
 
     return GraphResponse(
         workspace_id=workspace.id,
         title=workspace.title,
-        source_filename=workspace.source_filename,
+        source_filename="" if hide_filename else workspace.source_filename,
+        is_public=workspace.is_public,
+        ingest_status=workspace.ingest_status,
+        ingest_progress=workspace.ingest_progress,
+        ingest_stage=workspace.ingest_stage,
+        enabled_question_types=list(workspace.enabled_question_types or []),
         settings=resolved_settings,
-        nodes=[ConceptNodeRead.model_validate(node) for node in ordered_nodes],
+        nodes=serialized_nodes,
         edges=[
             PrerequisiteEdgeRead(
                 id=edge.id,
@@ -329,3 +1267,354 @@ async def get_workspace_graph(session: AsyncSession, workspace_id: UUID) -> Grap
         created_at=workspace.created_at,
         updated_at=workspace.updated_at,
     )
+
+
+async def get_workspace_graph(
+    session: AsyncSession,
+    workspace_id: UUID,
+    owner_id: UUID | None = None,
+) -> GraphResponse:
+    """Load a persisted workspace concept DAG and compute its topological ordering."""
+    stmt = (
+        select(Workspace)
+        .where(Workspace.id == workspace_id)
+        .options(
+            selectinload(Workspace.bkt_settings_row),
+            selectinload(Workspace.concept_nodes).selectinload(ConceptNode.source_chunks),
+            selectinload(Workspace.prerequisite_edges),
+        )
+    )
+    if owner_id is not None:
+        stmt = stmt.where(Workspace.owner_id == owner_id)
+    result = await session.execute(stmt)
+    workspace = result.scalar_one_or_none()
+    if workspace is None:
+        raise WorkspaceNotFoundError(f"Workspace {workspace_id} not found.")
+
+    user_filter = str(owner_id) if owner_id is not None else None
+    q_counts = await _load_question_counts_by_node(session, workspace_id, user_id=user_filter)
+    return _serialize_graph_response(workspace, q_counts, hide_filename=False)
+
+
+async def list_workspaces(
+    session: AsyncSession,
+    owner_id: UUID | None = None,
+) -> WorkspaceListResponse:
+    """List persisted workspaces scoped to owner_id when provided."""
+    stmt = (
+        select(Workspace)
+        .options(
+            selectinload(Workspace.bkt_settings_row),
+            selectinload(Workspace.concept_nodes),
+            selectinload(Workspace.prerequisite_edges),
+        )
+        .order_by(Workspace.created_at.desc())
+    )
+    if owner_id is not None:
+        stmt = stmt.where(Workspace.owner_id == owner_id)
+    result = await session.execute(stmt)
+    workspaces = list(result.scalars().all())
+    return WorkspaceListResponse(
+        workspaces=[
+            WorkspaceSummary(
+                workspace_id=ws.id,
+                title=ws.title,
+                source_filename=ws.source_filename,
+                is_public=ws.is_public,
+                ingest_status=ws.ingest_status,
+                ingest_progress=ws.ingest_progress,
+                enabled_question_types=list(ws.enabled_question_types or []),
+                node_count=len(ws.concept_nodes),
+                edge_count=len(ws.prerequisite_edges),
+                settings=resolve_workspace_bkt_settings(ws),
+                created_at=ws.created_at,
+                updated_at=ws.updated_at,
+            )
+            for ws in workspaces
+        ]
+    )
+
+
+async def list_public_workspaces(
+    session: AsyncSession,
+) -> PublicWorkspaceListResponse:
+    """List showcase workspaces explicitly marked is_public=True with cached question counts."""
+    stmt = (
+        select(Workspace)
+        .where(Workspace.is_public.is_(True))
+        .options(
+            selectinload(Workspace.bkt_settings_row),
+            selectinload(Workspace.concept_nodes),
+            selectinload(Workspace.prerequisite_edges),
+        )
+        .order_by(Workspace.updated_at.desc(), Workspace.created_at.desc())
+    )
+    result = await session.execute(stmt)
+    workspaces = list(result.scalars().all())
+
+    counts_by_ws: dict[UUID, int] = {}
+    if workspaces:
+        ws_ids = [ws.id for ws in workspaces]
+        count_stmt = (
+            select(DiagnosticQuestion.workspace_id, func.count(DiagnosticQuestion.id))
+            .where(DiagnosticQuestion.workspace_id.in_(ws_ids))
+            .group_by(DiagnosticQuestion.workspace_id)
+        )
+        count_result = await session.execute(count_stmt)
+        counts_by_ws = {ws_id: int(count) for ws_id, count in count_result.all()}
+
+    return PublicWorkspaceListResponse(
+        workspaces=[
+            PublicWorkspaceSummary(
+                workspace_id=ws.id,
+                title=ws.title,
+                node_count=len(ws.concept_nodes),
+                edge_count=len(ws.prerequisite_edges),
+                cached_question_count=counts_by_ws.get(ws.id, 0),
+                settings=resolve_workspace_bkt_settings(ws),
+                created_at=ws.created_at,
+                updated_at=ws.updated_at,
+            )
+            for ws in workspaces
+        ]
+    )
+
+
+async def get_public_workspace_graph(
+    session: AsyncSession,
+    workspace_id: UUID,
+) -> GraphResponse:
+    """Load a concept DAG strictly when the workspace is marked is_public=True."""
+    stmt = (
+        select(Workspace)
+        .where(Workspace.id == workspace_id, Workspace.is_public.is_(True))
+        .options(
+            selectinload(Workspace.bkt_settings_row),
+            selectinload(Workspace.concept_nodes).selectinload(ConceptNode.source_chunks),
+            selectinload(Workspace.prerequisite_edges),
+        )
+    )
+    result = await session.execute(stmt)
+    workspace = result.scalar_one_or_none()
+    if workspace is None:
+        raise WorkspaceNotFoundError(f"Public workspace {workspace_id} not found.")
+
+    q_counts = await _load_question_counts_by_node(session, workspace_id, user_id=None)
+    return _serialize_graph_response(workspace, q_counts, hide_filename=True)
+
+
+async def get_public_demo_question(
+    session: AsyncSession,
+    workspace_id: UUID,
+    request: DemoQuestionRequest,
+) -> DemoQuestionResponse:
+    """Return an already-cached diagnostic question for a public workspace (read-only)."""
+    ws_stmt = select(Workspace.id).where(
+        Workspace.id == workspace_id,
+        Workspace.is_public.is_(True),
+    )
+    ws_result = await session.execute(ws_stmt)
+    if ws_result.scalar_one_or_none() is None:
+        raise WorkspaceNotFoundError(f"Public workspace {workspace_id} not found.")
+
+    q_stmt = (
+        select(DiagnosticQuestion, ConceptNode)
+        .join(ConceptNode, DiagnosticQuestion.node_id == ConceptNode.id)
+        .where(DiagnosticQuestion.workspace_id == workspace_id)
+        .order_by(DiagnosticQuestion.created_at.desc(), DiagnosticQuestion.id.asc())
+    )
+    rows = list((await session.execute(q_stmt)).all())
+    if not rows:
+        return DemoQuestionResponse(
+            workspace_id=workspace_id,
+            has_question=False,
+            question=None,
+            available_count=0,
+        )
+
+    candidates = rows
+    if request.target_node_id is not None:
+        node_matches = [row for row in candidates if row[0].node_id == request.target_node_id]
+        if node_matches:
+            candidates = node_matches
+
+    if request.question_type is not None:
+        type_matches = [row for row in candidates if row[0].question_type == request.question_type]
+        if type_matches:
+            candidates = type_matches
+
+    excluded = set(request.exclude_question_ids)
+    if excluded:
+        unseen = [row for row in candidates if row[0].id not in excluded]
+        if unseen:
+            candidates = unseen
+
+    question, node = candidates[0]
+    return DemoQuestionResponse(
+        workspace_id=workspace_id,
+        has_question=True,
+        question=DemoQuestionItem(
+            question_id=question.id,
+            node_id=question.node_id,
+            concept_key=node.concept_key,
+            concept_name=node.name,
+            question_type=question.question_type,  # type: ignore[arg-type]
+            question_text=question.question_text,
+            options=list(question.options or []),
+            correct_answer=question.correct_answer,
+            accepted_answers=list(question.accepted_answers or []),
+            required_keywords=list(question.required_keywords or []),
+            model_answer=question.model_answer,
+            source_page_range=question.source_page_range,
+            origin=question.origin,
+            micro_explanation=question.micro_explanation,
+        ),
+        available_count=len(rows),
+    )
+
+
+async def get_workspace_mastery(
+    session: AsyncSession,
+    workspace_id: UUID,
+    user_id: str,
+    owner_id: UUID | None = None,
+) -> WorkspaceMasteryResponse:
+    """Return per-concept mastery probabilities for a user within a workspace."""
+    ws_stmt = (
+        select(Workspace)
+        .where(Workspace.id == workspace_id)
+        .options(
+            selectinload(Workspace.bkt_settings_row),
+            selectinload(Workspace.concept_nodes),
+        )
+    )
+    if owner_id is not None:
+        ws_stmt = ws_stmt.where(Workspace.owner_id == owner_id)
+    ws_result = await session.execute(ws_stmt)
+    workspace = ws_result.scalar_one_or_none()
+    if workspace is None:
+        raise WorkspaceNotFoundError(f"Workspace {workspace_id} not found.")
+
+    bkt = resolve_workspace_bkt_settings(workspace)
+
+    mastery_stmt = select(UserMastery).where(
+        UserMastery.workspace_id == workspace_id,
+        UserMastery.user_id == user_id,
+    )
+    mastery_result = await session.execute(mastery_stmt)
+    records_by_node = {rec.node_id: rec for rec in mastery_result.scalars().all()}
+
+    ordered_nodes = sorted(workspace.concept_nodes, key=lambda n: n.concept_key)
+    node_mastery: list[NodeMasteryRead] = []
+    for node in ordered_nodes:
+        rec = records_by_node.get(node.id)
+        p_mastery = rec.p_mastery if rec is not None else bkt.p_init
+        node_mastery.append(
+            NodeMasteryRead(
+                node_id=node.id,
+                concept_key=node.concept_key,
+                name=node.name,
+                p_mastery=p_mastery,
+                attempts=rec.attempts if rec is not None else 0,
+                correct_attempts=rec.correct_attempts if rec is not None else 0,
+                mastered=p_mastery >= bkt.mastery_threshold,
+                last_practiced_at=rec.last_practiced_at if rec is not None else None,
+            )
+        )
+
+    return WorkspaceMasteryResponse(
+        workspace_id=workspace.id,
+        user_id=user_id,
+        settings=bkt,
+        nodes=node_mastery,
+    )
+
+
+async def update_workspace_settings(
+    session: AsyncSession,
+    workspace_id: UUID,
+    overrides: WorkspaceSettingsUpdateRequest,
+    owner_id: UUID | None = None,
+) -> WorkspaceSettingsUpdateResponse:
+    """Update per-workspace BKT parameters and visibility in PostgreSQL."""
+    stmt = (
+        select(Workspace)
+        .where(Workspace.id == workspace_id)
+        .options(selectinload(Workspace.bkt_settings_row))
+    )
+    if owner_id is not None:
+        stmt = stmt.where(Workspace.owner_id == owner_id)
+    result = await session.execute(stmt)
+    workspace = result.scalar_one_or_none()
+    if workspace is None:
+        raise WorkspaceNotFoundError(f"Workspace {workspace_id} not found.")
+
+    current = resolve_workspace_bkt_settings(workspace)
+    updates = overrides.model_dump(exclude_none=True)
+    is_public_update = updates.pop("is_public", None)
+    updated = current.model_copy(update=updates)
+
+    if workspace.bkt_settings_row is None:
+        workspace.bkt_settings_row = WorkspaceSettings(
+            workspace_id=workspace.id,
+            p_init=updated.p_init,
+            p_transit=updated.p_transit,
+            p_slip=updated.p_slip,
+            p_guess=updated.p_guess,
+            mastery_threshold=updated.mastery_threshold,
+        )
+    else:
+        workspace.bkt_settings_row.p_init = updated.p_init
+        workspace.bkt_settings_row.p_transit = updated.p_transit
+        workspace.bkt_settings_row.p_slip = updated.p_slip
+        workspace.bkt_settings_row.p_guess = updated.p_guess
+        workspace.bkt_settings_row.mastery_threshold = updated.mastery_threshold
+
+    if is_public_update is not None:
+        workspace.is_public = bool(is_public_update)
+
+    workspace.settings = updated.model_dump()
+    workspace.updated_at = utc_now()
+
+    await session.commit()
+    await session.refresh(workspace)
+
+    return WorkspaceSettingsUpdateResponse(
+        workspace_id=workspace.id,
+        is_public=workspace.is_public,
+        settings=updated,
+        updated_at=workspace.updated_at,
+    )
+
+
+async def delete_workspace(
+    session: AsyncSession,
+    workspace_id: UUID,
+    owner_id: UUID,
+) -> WorkspaceDeleteResponse:
+    """Permanently delete a workspace owned by owner_id and cascade to all child rows."""
+    from app.services.study_pack import cancel_workspace_pack_queue
+
+    stmt = (
+        select(Workspace)
+        .where(Workspace.id == workspace_id, Workspace.owner_id == owner_id)
+        .options(
+            selectinload(Workspace.bkt_settings_row),
+            selectinload(Workspace.concept_nodes).selectinload(ConceptNode.source_chunks),
+            selectinload(Workspace.prerequisite_edges),
+            selectinload(Workspace.mastery_records),
+            selectinload(Workspace.diagnostic_questions),
+            selectinload(Workspace.source_chunks),
+        )
+    )
+    workspace = (await session.execute(stmt)).scalar_one_or_none()
+    if workspace is None:
+        raise WorkspaceNotFoundError(f"Workspace {workspace_id} not found.")
+
+    cancel_workspace_pack_queue(workspace_id)
+    for node in workspace.concept_nodes:
+        node.source_chunks.clear()
+    await session.delete(workspace)
+    await session.commit()
+
+    return WorkspaceDeleteResponse(workspace_id=workspace_id, deleted=True)

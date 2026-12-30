@@ -1,13 +1,22 @@
-"""Bayesian Knowledge Tracing (BKT), recursive root-gap diagnostic, and dynamic questioning."""
+"""Bayesian Knowledge Tracing (BKT), keyword-first grading, remediation queue, and topic-locked diagnostics."""
 
+import asyncio
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+import logging
+import re
+import time
+from typing import Any
 from uuid import UUID
 
+from fastapi import BackgroundTasks
 import networkx as nx
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from app.core.config import Settings
+from app.core.database import get_session_factory
 from app.core.llm import LLMProvider
 from app.models.base import utc_now
 from app.models.concept_node import ConceptNode
@@ -22,12 +31,60 @@ from app.schemas.diagnostic import (
     DiagnosticSubmitRequest,
     DiagnosticSubmitResponse,
     GeneratedQuestionPayload,
+    GradingStatus,
     RootGapStep,
+    SemanticKeywordCheckPayload,
 )
 from app.schemas.workspace import WorkspaceBKTSettings
-from app.services.graph_builder import WorkspaceNotFoundError
+from app.services.graph_builder import WorkspaceNotFoundError, resolve_workspace_bkt_settings
+from app.services.study_pack import format_source_chunks_for_prompt
 
 GENERATE_QUESTION_PROMPT_NAME = "generate_question"
+GENERATE_REMEDIATION_PROMPT_NAME = "generate_remediation_question"
+CHECK_SEMANTIC_KEYWORDS_PROMPT_NAME = "check_semantic_keywords"
+
+logger = logging.getLogger(__name__)
+_active_prefetch_keys: set[tuple[UUID, UUID, str, str]] = set()
+_active_remediation_keys: set[tuple[UUID, UUID, str, str]] = set()
+
+_PUNCT_CLEAN_RE = re.compile(r"[^a-z0-9\s]+")
+_DEFAULT_FUZZY_THRESHOLD = 0.82
+_DEFAULT_SHORT_PASS_RATIO = 0.6
+_DEFAULT_LONG_PASS_RATIO = 0.55
+_DEFAULT_APPLIED_PASS_RATIO = 0.55
+_DEFAULT_SEMANTIC_CHECK_MIN_RATIO = 0.35
+_DEFAULT_PARTIAL_CREDIT_MIN_RATIO = 0.40
+
+# Common CS synonym equivalence groups (normalized lowercase, hyphens turned into spaces)
+_PHRASE_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"fifo", "first in first out"}),
+    frozenset({"lifo", "last in first out"}),
+)
+_TOKEN_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"insert", "insertion", "inserting", "inserted", "add", "adding", "added", "enqueue", "enqueuing", "enqueued"}),
+    frozenset({"delete", "deletion", "deleting", "deleted", "remove", "removing", "removed", "dequeue", "dequeuing", "dequeued"}),
+    frozenset({"fixed", "limit", "limited", "static", "prior", "predefined"}),
+)
+_GENERIC_STOP_KEYWORDS: frozenset[str] = frozenset(
+    {"add", "added", "remove", "removed", "use", "used", "using", "call", "called", "store", "stored", "given", "value", "element"}
+)
+
+_TOKEN_TO_SYNONYMS: dict[str, frozenset[str]] = {}
+for _group in _TOKEN_SYNONYM_GROUPS:
+    for _term in _group:
+        _TOKEN_TO_SYNONYMS[_term] = _group
+
+
+@dataclass(frozen=True)
+class GradeResult:
+    """Detailed keyword-first + optional semantic grading outcome with partial credit."""
+
+    is_correct: bool
+    grading_status: GradingStatus
+    score_percent: int
+    matched_keywords: list[str]
+    missing_keywords: list[str]
+    feedback_note: str | None = None
 
 
 class DiagnosticNodeNotFoundError(Exception):
@@ -46,18 +103,14 @@ class DiagnosticQuestionAlreadyAnsweredError(Exception):
     """Raised when a learner attempts to submit an already-graded diagnostic question."""
 
 
-def resolve_workspace_bkt_settings(workspace: Workspace) -> WorkspaceBKTSettings:
-    """Resolve WorkspaceBKTSettings from workspace_settings row with JSONB fallback."""
-    if workspace.bkt_settings_row is not None:
-        row = workspace.bkt_settings_row
-        return WorkspaceBKTSettings(
-            p_init=row.p_init,
-            p_transit=row.p_transit,
-            p_slip=row.p_slip,
-            p_guess=row.p_guess,
-            mastery_threshold=row.mastery_threshold,
-        )
-    return WorkspaceBKTSettings.model_validate(workspace.settings)
+def is_remediation_pending(
+    workspace_id: UUID,
+    node_id: UUID,
+    user_id: str,
+    question_type: str,
+) -> bool:
+    """Return True if a background remediation question is currently generating."""
+    return (workspace_id, node_id, user_id, question_type) in _active_remediation_keys
 
 
 def update_bkt_mastery(
@@ -176,42 +229,374 @@ def _normalize_text(value: str) -> str:
     return " ".join(value.strip().casefold().split())
 
 
-def grade_answer(question: DiagnosticQuestion, user_answer: str) -> bool:
-    """Grade a learner's response against persisted ground-truth answer metadata."""
-    normalized_user = _normalize_text(user_answer)
-    if not normalized_user:
+def _normalize_for_keywords(value: str) -> str:
+    """Strip hyphens/punctuation, normalize case and whitespace (no grammar penalty)."""
+    lowered = value.strip().casefold().replace("-", " ").replace("_", " ")
+    cleaned = _PUNCT_CLEAN_RE.sub(" ", lowered)
+    return " ".join(cleaned.split())
+
+
+def _canonical_synonym_key(normalized_kw: str) -> str:
+    """Map equivalent acronym/expansion pairs to a single dedup key."""
+    for group in _PHRASE_SYNONYM_GROUPS:
+        if normalized_kw in group:
+            return min(group)
+    return normalized_kw
+
+
+def deduplicate_required_keywords(raw_keywords: list[str]) -> list[str]:
+    """Remove duplicate acronym/expansion pairs and generic filler verbs from required_keywords."""
+    cleaned: list[str] = []
+    seen_canonical: set[str] = set()
+    for raw in raw_keywords:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        norm = _normalize_for_keywords(stripped)
+        if not norm:
+            continue
+        if len(norm.split()) == 1 and norm in _GENERIC_STOP_KEYWORDS:
+            continue
+        canon = _canonical_synonym_key(norm)
+        if canon in seen_canonical:
+            continue
+        seen_canonical.add(canon)
+        cleaned.append(stripped)
+    return cleaned
+
+
+def _stem_token(token: str) -> str:
+    """Apply lightweight plural/suffix normalization for flexible keyword matching."""
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith("es") and token[-3] in {"s", "x", "z", "h"}:
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def _tokens_synonym_match(target_token: str, candidate_token: str) -> bool:
+    group = _TOKEN_TO_SYNONYMS.get(target_token)
+    if group is not None and candidate_token in group:
+        return True
+    stemmed_target = _stem_token(target_token)
+    stemmed_cand = _stem_token(candidate_token)
+    stem_group = _TOKEN_TO_SYNONYMS.get(stemmed_target)
+    return stem_group is not None and (candidate_token in stem_group or stemmed_cand in stem_group)
+
+
+def _token_matches(target_token: str, candidate_token: str, fuzzy_threshold: float) -> bool:
+    if target_token == candidate_token:
+        return True
+    if _tokens_synonym_match(target_token, candidate_token):
+        return True
+    stemmed_target = _stem_token(target_token)
+    stemmed_cand = _stem_token(candidate_token)
+    if stemmed_target == stemmed_cand:
+        return True
+    # Only apply fuzzy matching on tokens with length >= 4 to avoid false positives on short terms
+    if len(stemmed_target) >= 4 and len(stemmed_cand) >= 4:
+        return SequenceMatcher(None, stemmed_target, stemmed_cand).ratio() >= fuzzy_threshold
+    return False
+
+
+def _keyword_present(keyword: str, normalized_answer: str, answer_tokens: list[str], fuzzy_threshold: float) -> bool:
+    norm_kw = _normalize_for_keywords(keyword)
+    if not norm_kw:
         return False
+
+    # Phrase-level synonym equivalence (e.g., FIFO <-> First-In First-Out)
+    variants = {norm_kw}
+    for group in _PHRASE_SYNONYM_GROUPS:
+        if norm_kw in group:
+            variants.update(group)
+        else:
+            # Handle keywords containing the acronym/expansion, e.g. "FIFO order"
+            for term in group:
+                if term in norm_kw.split() or (len(term.split()) > 1 and term in norm_kw):
+                    for alt in group:
+                        variants.add(norm_kw.replace(term, alt))
+
+    for variant in variants:
+        if variant in normalized_answer:
+            return True
+        kw_tokens = variant.split()
+        if not kw_tokens or not answer_tokens:
+            continue
+        if len(kw_tokens) == 1:
+            target = kw_tokens[0]
+            if any(_token_matches(target, tok, fuzzy_threshold) for tok in answer_tokens):
+                return True
+            continue
+        window_size = len(kw_tokens)
+        if len(answer_tokens) >= window_size:
+            for i in range(len(answer_tokens) - window_size + 1):
+                window = " ".join(answer_tokens[i : i + window_size])
+                if SequenceMatcher(None, variant, window).ratio() >= fuzzy_threshold:
+                    return True
+        if all(
+            any(_token_matches(kw_tok, ans_tok, fuzzy_threshold) for ans_tok in answer_tokens)
+            for kw_tok in kw_tokens
+        ):
+            return True
+    return False
+
+
+def _format_keyword_list(items: list[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} & {items[1]}"
+    return ", ".join(items[:-1]) + f" & {items[-1]}"
+
+
+def _build_grade_outcome(
+    score_percent: int,
+    ratio: float,
+    pass_ratio: float,
+    partial_min_ratio: float,
+    matched: list[str],
+    missing: list[str],
+    semantic_note: str | None = None,
+) -> GradeResult:
+    score_clamped = max(0, min(100, int(score_percent)))
+    if ratio >= pass_ratio:
+        status: GradingStatus = "correct"
+        is_correct = True
+    elif ratio >= partial_min_ratio:
+        status = "partial"
+        is_correct = False
+    else:
+        status = "incorrect"
+        is_correct = False
+
+    parts: list[str] = []
+    if matched:
+        parts.append(f"Nailed {_format_keyword_list(matched)}")
+    if missing:
+        parts.append(f"missed {_format_keyword_list(missing)}")
+    if parts:
+        feedback = f"{score_clamped}% — " + "; ".join(parts)
+    else:
+        feedback = f"{score_clamped}%"
+    if semantic_note:
+        feedback = f"{feedback} ({semantic_note})"
+
+    return GradeResult(
+        is_correct=is_correct,
+        grading_status=status,
+        score_percent=score_clamped,
+        matched_keywords=matched,
+        missing_keywords=missing,
+        feedback_note=feedback,
+    )
+
+
+def _pass_ratio_for_type(question_type: str, settings: Settings | None) -> float:
+    if question_type == "short_answer":
+        return settings.short_answer_keyword_pass_ratio if settings else _DEFAULT_SHORT_PASS_RATIO
+    if question_type == "long_answer":
+        return settings.long_answer_keyword_pass_ratio if settings else _DEFAULT_LONG_PASS_RATIO
+    if question_type == "applied":
+        return settings.applied_keyword_pass_ratio if settings else _DEFAULT_APPLIED_PASS_RATIO
+    return _DEFAULT_SHORT_PASS_RATIO
+
+
+def grade_answer_detailed(
+    question: DiagnosticQuestion,
+    user_answer: str,
+    settings: Settings | None = None,
+) -> GradeResult:
+    """Grade answers with synonym + keyword flexibility and return partial-credit score_percent."""
+    normalized_user = _normalize_text(user_answer)
+    raw_keywords = [kw.strip() for kw in (question.required_keywords or []) if kw.strip()]
+    keywords = deduplicate_required_keywords(raw_keywords) or raw_keywords
+
+    if not normalized_user:
+        return GradeResult(
+            is_correct=False,
+            grading_status="incorrect",
+            score_percent=0,
+            matched_keywords=[],
+            missing_keywords=list(keywords),
+            feedback_note="0% — No answer provided.",
+        )
 
     normalized_correct = _normalize_text(question.correct_answer)
     if question.question_type == "mcq":
-        if normalized_user == normalized_correct:
-            return True
-        if len(normalized_user) == 1 and "a" <= normalized_user <= "z":
+        is_match = normalized_user == normalized_correct
+        if not is_match and len(normalized_user) == 1 and "a" <= normalized_user <= "z":
             idx = ord(normalized_user) - ord("a")
             if 0 <= idx < len(question.options):
-                return _normalize_text(question.options[idx]) == normalized_correct
-        return False
+                is_match = _normalize_text(question.options[idx]) == normalized_correct
+        return GradeResult(
+            is_correct=is_match,
+            grading_status="correct" if is_match else "incorrect",
+            score_percent=100 if is_match else 0,
+            matched_keywords=[],
+            missing_keywords=[],
+            feedback_note=None,
+        )
 
-    accepted = [_normalize_text(ans) for ans in question.accepted_answers]
-    if normalized_correct not in accepted:
-        accepted.append(normalized_correct)
-    return normalized_user in accepted
+    accepted_norm = {
+        _normalize_for_keywords(ans) for ans in (question.accepted_answers or []) if ans.strip()
+    }
+    accepted_norm.add(_normalize_for_keywords(question.correct_answer))
+    norm_kw_answer = _normalize_for_keywords(user_answer)
+    if norm_kw_answer and norm_kw_answer in accepted_norm:
+        return GradeResult(
+            is_correct=True,
+            grading_status="correct",
+            score_percent=100,
+            matched_keywords=list(keywords),
+            missing_keywords=[],
+            feedback_note=(
+                f"100% — Nailed {_format_keyword_list(keywords)}" if keywords else "100% — Exact match"
+            ),
+        )
+
+    if keywords:
+        fuzzy_threshold = (
+            settings.keyword_fuzzy_match_threshold if settings else _DEFAULT_FUZZY_THRESHOLD
+        )
+        partial_min_ratio = (
+            settings.partial_credit_min_ratio if settings else _DEFAULT_PARTIAL_CREDIT_MIN_RATIO
+        )
+        answer_tokens = norm_kw_answer.split()
+        matched: list[str] = []
+        missing: list[str] = []
+        for kw in keywords:
+            if _keyword_present(kw, norm_kw_answer, answer_tokens, fuzzy_threshold):
+                matched.append(kw)
+            else:
+                missing.append(kw)
+
+        ratio = len(matched) / len(keywords)
+        pass_ratio = _pass_ratio_for_type(question.question_type, settings)
+        score_pct = round(ratio * 100)
+        return _build_grade_outcome(
+            score_percent=score_pct,
+            ratio=ratio,
+            pass_ratio=pass_ratio,
+            partial_min_ratio=partial_min_ratio,
+            matched=matched,
+            missing=missing,
+        )
+
+    # Fallback when no required_keywords exist on legacy questions
+    exact_accepted = [_normalize_text(ans) for ans in (question.accepted_answers or [])]
+    if normalized_correct not in exact_accepted:
+        exact_accepted.append(normalized_correct)
+    is_match = normalized_user in exact_accepted
+    return GradeResult(
+        is_correct=is_match,
+        grading_status="correct" if is_match else "incorrect",
+        score_percent=100 if is_match else 0,
+        matched_keywords=[],
+        missing_keywords=[],
+        feedback_note="100% — Exact match" if is_match else "0% — Did not match expected answer",
+    )
+
+
+async def grade_answer_with_semantic_check(
+    question: DiagnosticQuestion,
+    user_answer: str,
+    settings: Settings | None = None,
+    llm_provider: LLMProvider | None = None,
+) -> GradeResult:
+    """Run deterministic synonym/keyword grading, plus a fast semantic check on borderline missing keywords."""
+    base = grade_answer_detailed(question, user_answer, settings=settings)
+    if question.question_type == "mcq" or llm_provider is None or not base.missing_keywords:
+        return base
+
+    total_keywords = len(base.matched_keywords) + len(base.missing_keywords)
+    if total_keywords == 0:
+        return base
+
+    pass_ratio = _pass_ratio_for_type(question.question_type, settings)
+    min_ratio = (
+        settings.semantic_check_min_ratio if settings else _DEFAULT_SEMANTIC_CHECK_MIN_RATIO
+    )
+    partial_min_ratio = (
+        settings.partial_credit_min_ratio if settings else _DEFAULT_PARTIAL_CREDIT_MIN_RATIO
+    )
+    base_ratio = len(base.matched_keywords) / total_keywords
+    if not (min_ratio <= base_ratio < pass_ratio):
+        return base
+
+    try:
+        semantic = await llm_provider.generate_structured(
+            prompt_name=CHECK_SEMANTIC_KEYWORDS_PROMPT_NAME,
+            context={
+                "question_text": question.question_text,
+                "model_answer": question.model_answer or question.correct_answer,
+                "user_answer": user_answer.strip(),
+                "missing_keywords": "\n".join(f"- {kw}" for kw in base.missing_keywords),
+            },
+            response_model=SemanticKeywordCheckPayload,
+            thinking_budget=settings.gemini_diagnostic_thinking_budget if settings else 0,
+        )
+    except Exception as exc:
+        logger.warning("Borderline semantic keyword check skipped due to error: %s", exc)
+        return base
+
+    if not semantic.matched_missing_keywords:
+        return base
+
+    missing_lookup = {kw.casefold(): kw for kw in base.missing_keywords}
+    newly_matched: list[str] = []
+    seen_new: set[str] = set()
+    for candidate in semantic.matched_missing_keywords:
+        canonical = missing_lookup.get(candidate.strip().casefold())
+        if canonical and canonical.casefold() not in seen_new:
+            seen_new.add(canonical.casefold())
+            newly_matched.append(canonical)
+
+    if not newly_matched:
+        return base
+
+    updated_matched = [*base.matched_keywords, *newly_matched]
+    updated_missing = [kw for kw in base.missing_keywords if kw.casefold() not in seen_new]
+    updated_ratio = len(updated_matched) / total_keywords
+    return _build_grade_outcome(
+        score_percent=round(updated_ratio * 100),
+        ratio=updated_ratio,
+        pass_ratio=pass_ratio,
+        partial_min_ratio=partial_min_ratio,
+        matched=updated_matched,
+        missing=updated_missing,
+        semantic_note=semantic.note,
+    )
+
+
+def grade_answer(
+    question: DiagnosticQuestion,
+    user_answer: str,
+    settings: Settings | None = None,
+) -> bool:
+    """Boolean wrapper around grade_answer_detailed."""
+    return grade_answer_detailed(question, user_answer, settings=settings).is_correct
 
 
 async def _load_workspace_with_graph(
     session: AsyncSession,
     workspace_id: UUID,
+    owner_id: UUID | None = None,
 ) -> Workspace:
-    """Load a Workspace with its settings, concept nodes, and prerequisite edges."""
+    """Load a Workspace with its settings, concept nodes (and chunks), and prerequisite edges."""
     stmt = (
         select(Workspace)
         .where(Workspace.id == workspace_id)
         .options(
             selectinload(Workspace.bkt_settings_row),
-            selectinload(Workspace.concept_nodes),
+            selectinload(Workspace.concept_nodes).selectinload(ConceptNode.source_chunks),
             selectinload(Workspace.prerequisite_edges),
+            selectinload(Workspace.source_chunks),
         )
     )
+    if owner_id is not None:
+        stmt = stmt.where(Workspace.owner_id == owner_id)
     result = await session.execute(stmt)
     workspace = result.scalar_one_or_none()
     if workspace is None:
@@ -252,6 +637,15 @@ def _select_target_node(
     request: DiagnosticNextRequest,
 ) -> tuple[ConceptNode | None, str, str]:
     """Select the next target ConceptNode and return (node, selection_reason, root_gap_context)."""
+    # Strict topic lock takes absolute precedence over mastery thresholds or root-gap redirects
+    if request.locked_node_id is not None:
+        locked = node_by_id.get(request.locked_node_id)
+        if locked is None:
+            raise DiagnosticNodeNotFoundError(
+                f"Locked node {request.locked_node_id} not found in workspace."
+            )
+        return locked, "topic_locked", "Focused practice locked on this concept."
+
     if request.target_node_id is not None:
         explicit = node_by_id.get(request.target_node_id)
         if explicit is None:
@@ -312,15 +706,456 @@ def _select_target_node(
     )
 
 
+def _build_question_prompt_context(
+    dag: nx.DiGraph,
+    node_by_key: dict[str, ConceptNode],
+    target_node: ConceptNode,
+    target_q_type: str,
+    root_gap_context: str,
+    settings: Settings,
+    fallback_chunks: list | None = None,
+) -> dict[str, Any]:
+    """Build the prompt template context for generating a concept diagnostic question."""
+    prereq_keys = sorted(dag.predecessors(target_node.concept_key))
+    if prereq_keys:
+        prereq_lines = [
+            f"- {node_by_key[pk].name} ({pk}): {node_by_key[pk].description or 'No description'}"
+            for pk in prereq_keys
+        ]
+        prerequisite_context = "\n".join(prereq_lines)
+    else:
+        prerequisite_context = "None (foundational root concept)."
+
+    chunks = list(target_node.source_chunks or []) or list(fallback_chunks or [])
+    return {
+        "concept_key": target_node.concept_key,
+        "concept_name": target_node.name,
+        "concept_description": target_node.description or "No additional description.",
+        "prerequisite_context": prerequisite_context,
+        "target_question_type": target_q_type,
+        "mcq_option_count": settings.default_mcq_options_count,
+        "root_gap_context": root_gap_context,
+        "source_chunks_text": format_source_chunks_for_prompt(chunks),
+    }
+
+
+async def _fetch_unanswered_questions(
+    session: AsyncSession,
+    workspace_id: UUID,
+    node_id: UUID,
+    user_id: str,
+    question_type: str,
+    limit: int,
+) -> list[DiagnosticQuestion]:
+    """Return up to `limit` oldest unanswered DiagnosticQuestion rows for a target node."""
+    stmt = (
+        select(DiagnosticQuestion)
+        .where(
+            DiagnosticQuestion.workspace_id == workspace_id,
+            DiagnosticQuestion.node_id == node_id,
+            DiagnosticQuestion.user_id == user_id,
+            DiagnosticQuestion.question_type == question_type,
+            DiagnosticQuestion.is_answered.is_(False),
+        )
+        .order_by(DiagnosticQuestion.created_at.asc())
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def _count_questions_for_node_format(
+    session: AsyncSession,
+    workspace_id: UUID,
+    node_id: UUID,
+    user_id: str,
+    question_type: str,
+) -> tuple[int, int]:
+    """Return (unseen_count, total_count) for (workspace, node, user, question_type)."""
+    total = int(
+        (
+            await session.execute(
+                select(func.count(DiagnosticQuestion.id)).where(
+                    DiagnosticQuestion.workspace_id == workspace_id,
+                    DiagnosticQuestion.node_id == node_id,
+                    DiagnosticQuestion.user_id == user_id,
+                    DiagnosticQuestion.question_type == question_type,
+                )
+            )
+        ).scalar_one()
+    )
+    unseen = int(
+        (
+            await session.execute(
+                select(func.count(DiagnosticQuestion.id)).where(
+                    DiagnosticQuestion.workspace_id == workspace_id,
+                    DiagnosticQuestion.node_id == node_id,
+                    DiagnosticQuestion.user_id == user_id,
+                    DiagnosticQuestion.question_type == question_type,
+                    DiagnosticQuestion.is_answered.is_(False),
+                )
+            )
+        ).scalar_one()
+    )
+    return unseen, total
+
+
+async def _clone_questions_for_repeat(
+    session: AsyncSession,
+    workspace_id: UUID,
+    node_id: UUID,
+    user_id: str,
+    question_type: str,
+) -> list[DiagnosticQuestion]:
+    """Clone distinct answered questions into fresh unseen rows (origin='repeat') to avoid 409."""
+    existing = list(
+        (
+            await session.execute(
+                select(DiagnosticQuestion)
+                .where(
+                    DiagnosticQuestion.workspace_id == workspace_id,
+                    DiagnosticQuestion.node_id == node_id,
+                    DiagnosticQuestion.user_id == user_id,
+                    DiagnosticQuestion.question_type == question_type,
+                    DiagnosticQuestion.origin != "repeat",
+                )
+                .order_by(DiagnosticQuestion.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not existing:
+        existing = list(
+            (
+                await session.execute(
+                    select(DiagnosticQuestion)
+                    .where(
+                        DiagnosticQuestion.workspace_id == workspace_id,
+                        DiagnosticQuestion.node_id == node_id,
+                        DiagnosticQuestion.user_id == user_id,
+                        DiagnosticQuestion.question_type == question_type,
+                    )
+                    .order_by(DiagnosticQuestion.created_at.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    cloned: list[DiagnosticQuestion] = []
+    seen_texts: set[str] = set()
+    for q in existing:
+        norm = _normalize_text(q.question_text)
+        if norm in seen_texts:
+            continue
+        seen_texts.add(norm)
+        copy_row = DiagnosticQuestion(
+            workspace_id=q.workspace_id,
+            node_id=q.node_id,
+            user_id=q.user_id,
+            question_type=q.question_type,
+            question_text=q.question_text,
+            options=list(q.options or []),
+            correct_answer=q.correct_answer,
+            accepted_answers=list(q.accepted_answers or []),
+            required_keywords=list(q.required_keywords or []),
+            model_answer=q.model_answer,
+            source_page_range=q.source_page_range,
+            origin="repeat",
+            micro_explanation=q.micro_explanation,
+        )
+        session.add(copy_row)
+        cloned.append(copy_row)
+
+    await session.commit()
+    for row in cloned:
+        await session.refresh(row)
+    return cloned
+
+
+async def _create_and_persist_question(
+    session: AsyncSession,
+    llm_provider: LLMProvider,
+    settings: Settings,
+    workspace_id: UUID,
+    target_node: ConceptNode,
+    user_id: str,
+    prompt_context: dict[str, Any],
+) -> DiagnosticQuestion:
+    """Call LLMProvider to generate one diagnostic question and persist it."""
+    generated = await llm_provider.generate_structured(
+        prompt_name=GENERATE_QUESTION_PROMPT_NAME,
+        context=prompt_context,
+        response_model=GeneratedQuestionPayload,
+        thinking_budget=settings.gemini_diagnostic_thinking_budget,
+    )
+    question_row = DiagnosticQuestion(
+        workspace_id=workspace_id,
+        node_id=target_node.id,
+        user_id=user_id,
+        question_type=generated.question_type,
+        question_text=generated.question_text,
+        options=generated.options,
+        correct_answer=generated.correct_answer,
+        accepted_answers=generated.accepted_answers,
+        required_keywords=generated.required_keywords,
+        model_answer=generated.model_answer,
+        source_page_range=generated.source_page_range,
+        origin="on_demand",
+        micro_explanation=generated.micro_explanation,
+    )
+    session.add(question_row)
+    await session.commit()
+    await session.refresh(question_row)
+    return question_row
+
+
+def _to_public_question(
+    question_row: DiagnosticQuestion,
+    target_node: ConceptNode,
+) -> DiagnosticQuestionPublic:
+    """Convert a persisted DiagnosticQuestion ORM row into its public API schema."""
+    is_mcq = question_row.question_type == "mcq"
+    return DiagnosticQuestionPublic(
+        question_id=question_row.id,
+        node_id=target_node.id,
+        concept_key=target_node.concept_key,
+        concept_name=target_node.name,
+        question_type=question_row.question_type,  # type: ignore[arg-type]
+        question_text=question_row.question_text,
+        options=list(question_row.options or []),
+        required_keywords=[] if is_mcq else list(question_row.required_keywords or []),
+        model_answer=None if is_mcq else (question_row.model_answer or question_row.correct_answer),
+        source_page_range=question_row.source_page_range,
+        origin=question_row.origin,
+    )
+
+
+async def generate_remediation_question_task(
+    session_factory: async_sessionmaker[AsyncSession],
+    llm_provider: LLMProvider,
+    settings: Settings,
+    workspace_id: UUID,
+    node_id: UUID,
+    user_id: str,
+    question_type: str,
+    missed_question_text: str,
+    user_answer: str,
+    missing_keywords: list[str],
+) -> None:
+    """Mistake-triggered background task generating a reframed reinforcement question."""
+    dedup_key = (workspace_id, node_id, user_id, question_type)
+    if dedup_key in _active_remediation_keys:
+        return
+    _active_remediation_keys.add(dedup_key)
+    try:
+        async with session_factory() as bg_session:
+            ws_stmt = (
+                select(Workspace)
+                .where(Workspace.id == workspace_id)
+                .options(
+                    selectinload(Workspace.concept_nodes).selectinload(ConceptNode.source_chunks),
+                    selectinload(Workspace.source_chunks),
+                )
+            )
+            workspace = (await bg_session.execute(ws_stmt)).scalar_one_or_none()
+            if workspace is None:
+                return
+            target_node = next((n for n in workspace.concept_nodes if n.id == node_id), None)
+            if target_node is None:
+                return
+
+            prev_rows = list(
+                (
+                    await bg_session.execute(
+                        select(DiagnosticQuestion.question_text)
+                        .where(
+                            DiagnosticQuestion.workspace_id == workspace_id,
+                            DiagnosticQuestion.node_id == node_id,
+                            DiagnosticQuestion.user_id == user_id,
+                            DiagnosticQuestion.question_type == question_type,
+                        )
+                        .order_by(DiagnosticQuestion.created_at.desc())
+                        .limit(settings.remediation_max_previous_questions)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            previous_questions = (
+                "\n".join(f"- {q}" for q in prev_rows) if prev_rows else "None."
+            )
+            chunks = list(target_node.source_chunks or []) or list(workspace.source_chunks or [])
+
+            context = {
+                "concept_key": target_node.concept_key,
+                "concept_name": target_node.name,
+                "concept_description": target_node.description or "No additional description.",
+                "target_question_type": question_type,
+                "mcq_option_count": settings.default_mcq_options_count,
+                "missed_question_text": missed_question_text,
+                "user_answer": user_answer,
+                "missing_keywords": ", ".join(missing_keywords) if missing_keywords else "Core concept reasoning",
+                "previous_questions": previous_questions,
+                "source_chunks_text": format_source_chunks_for_prompt(chunks),
+            }
+
+            generated = await llm_provider.generate_structured(
+                prompt_name=GENERATE_REMEDIATION_PROMPT_NAME,
+                context=context,
+                response_model=GeneratedQuestionPayload,
+                thinking_budget=settings.gemini_diagnostic_thinking_budget,
+            )
+
+            bg_session.add(
+                DiagnosticQuestion(
+                    workspace_id=workspace_id,
+                    node_id=node_id,
+                    user_id=user_id,
+                    question_type=generated.question_type,
+                    question_text=generated.question_text,
+                    options=generated.options,
+                    correct_answer=generated.correct_answer,
+                    accepted_answers=generated.accepted_answers,
+                    required_keywords=generated.required_keywords,
+                    model_answer=generated.model_answer,
+                    source_page_range=generated.source_page_range,
+                    origin="remediation",
+                    micro_explanation=generated.micro_explanation,
+                )
+            )
+            await bg_session.commit()
+    except Exception as exc:
+        logger.warning(
+            "Background remediation question generation failed workspace=%s node=%s: %s",
+            workspace_id,
+            node_id,
+            exc,
+        )
+    finally:
+        _active_remediation_keys.discard(dedup_key)
+
+
+async def prefetch_diagnostic_questions(
+    session_factory: async_sessionmaker[AsyncSession],
+    llm_provider: LLMProvider,
+    settings: Settings,
+    workspace_id: UUID,
+    target_node_id: UUID,
+    user_id: str,
+    question_type: str,
+    root_gap_context: str,
+    target_unanswered_count: int | None = None,
+) -> None:
+    """Background task that pre-generates extra unanswered questions per target node."""
+    if settings.diagnostic_prefetch_count <= 0:
+        return
+    prefetch_target = (
+        target_unanswered_count
+        if target_unanswered_count is not None
+        else 1 + settings.diagnostic_prefetch_count
+    )
+
+    dedup_key = (workspace_id, target_node_id, user_id, question_type)
+    if dedup_key in _active_prefetch_keys:
+        return
+
+    _active_prefetch_keys.add(dedup_key)
+    try:
+        async with session_factory() as bg_session:
+            try:
+                workspace = await _load_workspace_with_graph(bg_session, workspace_id)
+            except WorkspaceNotFoundError:
+                return
+
+            dag, node_by_key, node_by_id = build_workspace_dag(
+                workspace.concept_nodes,
+                workspace.prerequisite_edges,
+            )
+            target_node = node_by_id.get(target_node_id)
+            if target_node is None:
+                return
+
+            existing_rows = await _fetch_unanswered_questions(
+                session=bg_session,
+                workspace_id=workspace_id,
+                node_id=target_node.id,
+                user_id=user_id,
+                question_type=question_type,
+                limit=prefetch_target,
+            )
+            needed = max(0, prefetch_target - len(existing_rows))
+            if needed <= 0:
+                return
+
+            prompt_context = _build_question_prompt_context(
+                dag=dag,
+                node_by_key=node_by_key,
+                target_node=target_node,
+                target_q_type=question_type,
+                root_gap_context=root_gap_context,
+                settings=settings,
+                fallback_chunks=workspace.source_chunks,
+            )
+
+            generated_batch = await asyncio.gather(
+                *[
+                    llm_provider.generate_structured(
+                        prompt_name=GENERATE_QUESTION_PROMPT_NAME,
+                        context=prompt_context,
+                        response_model=GeneratedQuestionPayload,
+                        thinking_budget=settings.gemini_diagnostic_thinking_budget,
+                    )
+                    for _ in range(needed)
+                ]
+            )
+            for generated in generated_batch:
+                bg_session.add(
+                    DiagnosticQuestion(
+                        workspace_id=workspace.id,
+                        node_id=target_node.id,
+                        user_id=user_id,
+                        question_type=generated.question_type,
+                        question_text=generated.question_text,
+                        options=generated.options,
+                        correct_answer=generated.correct_answer,
+                        accepted_answers=generated.accepted_answers,
+                        required_keywords=generated.required_keywords,
+                        model_answer=generated.model_answer,
+                        source_page_range=generated.source_page_range,
+                        origin="study_pack",
+                        micro_explanation=generated.micro_explanation,
+                    )
+                )
+            await bg_session.commit()
+    except Exception as exc:
+        logger.warning(
+            "Background diagnostic prefetch skipped for workspace=%s node=%s: %s",
+            workspace_id,
+            target_node_id,
+            exc,
+        )
+    finally:
+        _active_prefetch_keys.discard(dedup_key)
+
+
 async def generate_next_diagnostic(
     session: AsyncSession,
     llm_provider: LLMProvider,
     settings: Settings,
     workspace_id: UUID,
+    user_id: str,
     request: DiagnosticNextRequest,
+    owner_id: UUID | None = None,
+    background_tasks: BackgroundTasks | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> DiagnosticNextResponse:
-    """Select the next concept node, generate a diagnostic question via LLM, and persist it."""
-    workspace = await _load_workspace_with_graph(session, workspace_id)
+    """Return an unseen question with strict topic lock, exhaustion notices, or adaptive fallback."""
+    t_total_start = time.perf_counter()
+    t_db_start = time.perf_counter()
+
+    workspace = await _load_workspace_with_graph(session, workspace_id, owner_id=owner_id)
     bkt = resolve_workspace_bkt_settings(workspace)
     dag, node_by_key, node_by_id = build_workspace_dag(
         workspace.concept_nodes,
@@ -329,7 +1164,7 @@ async def generate_next_diagnostic(
     mastery_by_key, _ = await _load_user_mastery_map(
         session=session,
         workspace_id=workspace_id,
-        user_id=request.user_id,
+        user_id=user_id,
         nodes=workspace.concept_nodes,
         bkt=bkt,
     )
@@ -345,75 +1180,235 @@ async def generate_next_diagnostic(
     if target_node is None:
         return DiagnosticNextResponse(
             workspace_id=workspace.id,
-            user_id=request.user_id,
+            user_id=user_id,
+            status="all_mastered",
             all_mastered=True,
             selection_reason=selection_reason,
             question=None,
         )
 
-    prereq_keys = sorted(dag.predecessors(target_node.concept_key))
-    if prereq_keys:
-        prereq_lines = [
-            f"- {node_by_key[pk].name} ({pk}): {node_by_key[pk].description or 'No description'}"
-            for pk in prereq_keys
-        ]
-        prerequisite_context = "\n".join(prereq_lines)
-    else:
-        prerequisite_context = "None (foundational root concept)."
-
     target_q_type = request.question_type or settings.default_question_type
-    generated = await llm_provider.generate_structured(
-        prompt_name=GENERATE_QUESTION_PROMPT_NAME,
-        context={
-            "concept_key": target_node.concept_key,
-            "concept_name": target_node.name,
-            "concept_description": target_node.description or "No additional description.",
-            "prerequisite_context": prerequisite_context,
-            "target_question_type": target_q_type,
-            "mcq_option_count": settings.default_mcq_options_count,
-            "root_gap_context": root_gap_context,
-        },
-        response_model=GeneratedQuestionPayload,
-    )
-
-    question_row = DiagnosticQuestion(
+    unseen_count, total_count = await _count_questions_for_node_format(
+        session=session,
         workspace_id=workspace.id,
         node_id=target_node.id,
-        user_id=request.user_id,
-        question_type=generated.question_type,
-        question_text=generated.question_text,
-        options=generated.options,
-        correct_answer=generated.correct_answer,
-        accepted_answers=generated.accepted_answers,
-        micro_explanation=generated.micro_explanation,
+        user_id=user_id,
+        question_type=target_q_type,
     )
-    session.add(question_row)
-    await session.commit()
-    await session.refresh(question_row)
 
+    # Strict Topic Lock mode: zero repeats, never auto-switch, no surprise LLM blocking calls
+    if request.locked_node_id is not None:
+        unanswered_rows = await _fetch_unanswered_questions(
+            session=session,
+            workspace_id=workspace.id,
+            node_id=target_node.id,
+            user_id=user_id,
+            question_type=target_q_type,
+            limit=1,
+        )
+        if unanswered_rows:
+            q_row = unanswered_rows[0]
+            if q_row.node_id != request.locked_node_id:
+                raise RuntimeError(
+                    f"Topic isolation violation: question {q_row.id} belongs to node "
+                    f"{q_row.node_id}, expected locked_node_id {request.locked_node_id}."
+                )
+            return DiagnosticNextResponse(
+                workspace_id=workspace.id,
+                user_id=user_id,
+                status="ok",
+                all_mastered=False,
+                selection_reason=selection_reason,
+                locked_node_id=target_node.id,
+                available_unseen_count=unseen_count,
+                total_question_count=total_count,
+                remediation_pending=is_remediation_pending(
+                    workspace.id, target_node.id, user_id, target_q_type
+                ),
+                pack_status=target_node.pack_status,
+                question=_to_public_question(q_row, target_node),
+            )
+
+        # No unseen questions left for (user, locked_node, format)
+        if total_count == 0:
+            return DiagnosticNextResponse(
+                workspace_id=workspace.id,
+                user_id=user_id,
+                status="format_not_generated",
+                all_mastered=False,
+                selection_reason=selection_reason,
+                locked_node_id=target_node.id,
+                available_unseen_count=0,
+                total_question_count=0,
+                remediation_pending=False,
+                pack_status=target_node.pack_status,
+                question=None,
+            )
+
+        if request.allow_repeat:
+            cloned_rows = await _clone_questions_for_repeat(
+                session=session,
+                workspace_id=workspace.id,
+                node_id=target_node.id,
+                user_id=user_id,
+                question_type=target_q_type,
+            )
+            if cloned_rows:
+                return DiagnosticNextResponse(
+                    workspace_id=workspace.id,
+                    user_id=user_id,
+                    status="ok",
+                    all_mastered=False,
+                    selection_reason="topic_locked_repeat",
+                    locked_node_id=target_node.id,
+                    available_unseen_count=len(cloned_rows),
+                    total_question_count=total_count + len(cloned_rows),
+                    remediation_pending=False,
+                    pack_status=target_node.pack_status,
+                    question=_to_public_question(cloned_rows[0], target_node),
+                )
+
+        rem_pending = is_remediation_pending(workspace.id, target_node.id, user_id, target_q_type)
+        return DiagnosticNextResponse(
+            workspace_id=workspace.id,
+            user_id=user_id,
+            status="remediation_pending" if rem_pending else "topic_exhausted",
+            all_mastered=False,
+            selection_reason=selection_reason,
+            locked_node_id=target_node.id,
+            available_unseen_count=0,
+            total_question_count=total_count,
+            remediation_pending=rem_pending,
+            pack_status=target_node.pack_status,
+            question=None,
+        )
+
+    # Unlocked adaptive mode (existing behavior with DB-first reuse & background prefetch)
+    desired_total_unanswered = 1 + settings.diagnostic_prefetch_count
+    unanswered_rows = await _fetch_unanswered_questions(
+        session=session,
+        workspace_id=workspace.id,
+        node_id=target_node.id,
+        user_id=user_id,
+        question_type=target_q_type,
+        limit=desired_total_unanswered,
+    )
+    existing_question = unanswered_rows[0] if unanswered_rows else None
+    resolved_factory = session_factory or get_session_factory()
+
+    if existing_question is not None:
+        db_ms = (time.perf_counter() - t_db_start) * 1000.0
+        remaining_after_serve = max(0, len(unanswered_rows) - 1)
+        if (
+            background_tasks is not None
+            and settings.diagnostic_prefetch_count > 0
+            and remaining_after_serve < settings.diagnostic_prefetch_count
+        ):
+            background_tasks.add_task(
+                prefetch_diagnostic_questions,
+                session_factory=resolved_factory,
+                llm_provider=llm_provider,
+                settings=settings,
+                workspace_id=workspace.id,
+                target_node_id=target_node.id,
+                user_id=user_id,
+                question_type=target_q_type,
+                root_gap_context=root_gap_context,
+                target_unanswered_count=desired_total_unanswered,
+            )
+
+        total_ms = (time.perf_counter() - t_total_start) * 1000.0
+        logger.info(
+            "diagnostic/next workspace=%s node=%s cache_hit=True db_ms=%.2f llm_ms=0.00 total_ms=%.2f",
+            workspace_id,
+            target_node.concept_key,
+            db_ms,
+            total_ms,
+        )
+        return DiagnosticNextResponse(
+            workspace_id=workspace.id,
+            user_id=user_id,
+            status="ok",
+            all_mastered=False,
+            selection_reason=selection_reason,
+            available_unseen_count=unseen_count,
+            total_question_count=total_count,
+            pack_status=target_node.pack_status,
+            question=_to_public_question(existing_question, target_node),
+        )
+
+    db_ms = (time.perf_counter() - t_db_start) * 1000.0
+    prompt_context = _build_question_prompt_context(
+        dag=dag,
+        node_by_key=node_by_key,
+        target_node=target_node,
+        target_q_type=target_q_type,
+        root_gap_context=root_gap_context,
+        settings=settings,
+        fallback_chunks=workspace.source_chunks,
+    )
+    t_llm_start = time.perf_counter()
+    question_row = await _create_and_persist_question(
+        session=session,
+        llm_provider=llm_provider,
+        settings=settings,
+        workspace_id=workspace.id,
+        target_node=target_node,
+        user_id=user_id,
+        prompt_context=prompt_context,
+    )
+    llm_ms = (time.perf_counter() - t_llm_start) * 1000.0
+
+    if background_tasks is not None and settings.diagnostic_prefetch_count > 0:
+        background_tasks.add_task(
+            prefetch_diagnostic_questions,
+            session_factory=resolved_factory,
+            llm_provider=llm_provider,
+            settings=settings,
+            workspace_id=workspace.id,
+            target_node_id=target_node.id,
+            user_id=user_id,
+            question_type=target_q_type,
+            root_gap_context=root_gap_context,
+            target_unanswered_count=desired_total_unanswered,
+        )
+
+    total_ms = (time.perf_counter() - t_total_start) * 1000.0
+    logger.info(
+        "diagnostic/next workspace=%s node=%s cache_hit=False db_ms=%.2f llm_ms=%.2f total_ms=%.2f",
+        workspace_id,
+        target_node.concept_key,
+        db_ms,
+        llm_ms,
+        total_ms,
+    )
     return DiagnosticNextResponse(
         workspace_id=workspace.id,
-        user_id=request.user_id,
+        user_id=user_id,
+        status="ok",
         all_mastered=False,
         selection_reason=selection_reason,
-        question=DiagnosticQuestionPublic(
-            question_id=question_row.id,
-            node_id=target_node.id,
-            concept_key=target_node.concept_key,
-            concept_name=target_node.name,
-            question_type=generated.question_type,
-            question_text=question_row.question_text,
-            options=question_row.options,
-        ),
+        available_unseen_count=1,
+        total_question_count=total_count + 1,
+        pack_status=target_node.pack_status,
+        question=_to_public_question(question_row, target_node),
     )
 
 
 async def submit_diagnostic_answer(
     session: AsyncSession,
     workspace_id: UUID,
+    user_id: str,
     request: DiagnosticSubmitRequest,
+    owner_id: UUID | None = None,
+    settings: Settings | None = None,
+    background_tasks: BackgroundTasks | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    llm_provider: LLMProvider | None = None,
 ) -> DiagnosticSubmitResponse:
-    """Grade an answer, apply BKT mastery update, and return root-gap trace if incorrect."""
+    """Grade immediately (<30ms DB+BKT), return matched/missing keywords, and enqueue remediation on mistakes."""
+    workspace = await _load_workspace_with_graph(session, workspace_id, owner_id=owner_id)
+
     q_stmt = select(DiagnosticQuestion).where(
         DiagnosticQuestion.id == request.question_id,
         DiagnosticQuestion.workspace_id == workspace_id,
@@ -424,7 +1419,7 @@ async def submit_diagnostic_answer(
         raise DiagnosticQuestionNotFoundError(
             f"Diagnostic question {request.question_id} not found in workspace {workspace_id}."
         )
-    if question.user_id != request.user_id:
+    if question.user_id != user_id:
         raise DiagnosticQuestionOwnershipError(
             "Diagnostic question belongs to a different user_id."
         )
@@ -433,7 +1428,6 @@ async def submit_diagnostic_answer(
             f"Diagnostic question {request.question_id} has already been answered."
         )
 
-    workspace = await _load_workspace_with_graph(session, workspace_id)
     bkt = resolve_workspace_bkt_settings(workspace)
     dag, node_by_key, node_by_id = build_workspace_dag(
         workspace.concept_nodes,
@@ -446,12 +1440,18 @@ async def submit_diagnostic_answer(
     mastery_by_key, record_by_node_id = await _load_user_mastery_map(
         session=session,
         workspace_id=workspace_id,
-        user_id=request.user_id,
+        user_id=user_id,
         nodes=workspace.concept_nodes,
         bkt=bkt,
     )
 
-    is_correct = grade_answer(question, request.user_answer)
+    grade = await grade_answer_with_semantic_check(
+        question,
+        request.user_answer,
+        settings=settings,
+        llm_provider=llm_provider,
+    )
+    is_correct = grade.is_correct
     now = utc_now()
     question.is_answered = True
     question.answered_correctly = is_correct
@@ -465,7 +1465,7 @@ async def submit_diagnostic_answer(
         mastery_record = UserMastery(
             workspace_id=workspace.id,
             node_id=target_node.id,
-            user_id=request.user_id,
+            user_id=user_id,
             p_mastery=updated_p,
             attempts=1,
             correct_attempts=1 if is_correct else 0,
@@ -499,14 +1499,44 @@ async def submit_diagnostic_answer(
 
     await session.commit()
 
+    # Silently enqueue mistake-triggered background remediation (zero UI buffering)
+    if (
+        not is_correct
+        and background_tasks is not None
+        and llm_provider is not None
+        and settings is not None
+    ):
+        resolved_factory = session_factory or get_session_factory()
+        background_tasks.add_task(
+            generate_remediation_question_task,
+            session_factory=resolved_factory,
+            llm_provider=llm_provider,
+            settings=settings,
+            workspace_id=workspace.id,
+            node_id=target_node.id,
+            user_id=user_id,
+            question_type=question.question_type,
+            missed_question_text=question.question_text,
+            user_answer=request.user_answer.strip(),
+            missing_keywords=grade.missing_keywords,
+        )
+
     return DiagnosticSubmitResponse(
         workspace_id=workspace.id,
-        user_id=request.user_id,
+        user_id=user_id,
         question_id=question.id,
         node_id=target_node.id,
         concept_key=target_node.concept_key,
         is_correct=is_correct,
+        grading_status=grade.grading_status,
+        score_percent=grade.score_percent,
+        feedback_note=grade.feedback_note,
         correct_answer=question.correct_answer,
+        model_answer=question.model_answer or question.correct_answer,
+        required_keywords=list(question.required_keywords or []),
+        matched_keywords=grade.matched_keywords,
+        missing_keywords=grade.missing_keywords,
+        source_page_range=question.source_page_range,
         micro_explanation=question.micro_explanation,
         previous_p_mastery=previous_p,
         updated_p_mastery=updated_p,

@@ -1,11 +1,22 @@
 """FastAPI application entrypoint."""
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+import logging
 
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api.routes.auth import router as auth_router
 from app.api.routes.diagnostic import router as diagnostic_router
+from app.api.routes.public import router as public_router
 from app.api.routes.workspaces import router as workspaces_router
 from app.core.config import Settings, get_settings
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s: %(message)s")
+logging.getLogger("app").setLevel(logging.INFO)
+
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
@@ -22,6 +33,23 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    @application.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        headers: dict[str, str] = {}
+        origin = request.headers.get("origin")
+        if origin and (origin in settings.cors_origins or "*" in settings.cors_origins):
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Credentials"] = "true"
+            headers["Vary"] = "Origin"
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Internal server error: {type(exc).__name__}"},
+            headers=headers,
+        )
+
+    application.include_router(auth_router)
+    application.include_router(public_router)
     application.include_router(workspaces_router)
     application.include_router(diagnostic_router)
 
