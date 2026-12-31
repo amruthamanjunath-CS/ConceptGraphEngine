@@ -29,5 +29,9 @@ A student just answered a practice question **incorrectly**. Generate **ONE fres
 ## Previous Questions (DO NOT REPEAT)
 {{previous_questions}}
 
+## Reference Exam Style Summary (Optional — Match Style, Never Copy Verbatim)
+If provided (not `"None provided."`), mirror this exam style, phrasing verbs, difficulty level, and numerical/theory/code balance **without** copying any previous-year questions verbatim.
+{{reference_style_summary}}
+
 ## PDF Source Chunks for This Concept
 {{source_chunks_text}}

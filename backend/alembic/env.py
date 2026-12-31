@@ -9,6 +9,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
+from app.core.database import prepare_async_database_url
 from app.models import Base
 
 config = context.config
@@ -20,8 +21,9 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
-    """Resolve database URL from Pydantic Settings without hardcoding credentials."""
-    return get_settings().database_url
+    """Resolve and normalize database URL from Pydantic Settings without hardcoding credentials."""
+    normalized_url, _ = prepare_async_database_url(get_settings().database_url)
+    return normalized_url
 
 
 def run_migrations_offline() -> None:
@@ -48,11 +50,13 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_async_migrations() -> None:
     """Create an async engine and run migrations."""
     section = config.get_section(config.config_ini_section, {})
-    section["sqlalchemy.url"] = get_database_url()
+    normalized_url, connect_args = prepare_async_database_url(get_settings().database_url)
+    section["sqlalchemy.url"] = normalized_url
     connectable = async_engine_from_config(
         section,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
     async with connectable.connect() as connection:

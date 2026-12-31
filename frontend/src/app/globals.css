@@ -1,21 +1,731 @@
 @import "tailwindcss";
 
-:root {
-  color-scheme: dark;
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-header: var(--bg-header);
+  --color-header-border: var(--border-header);
+  --color-surface: var(--bg-surface);
+  --color-surface-elevated: var(--bg-surface-elevated);
+  --color-subtle: var(--bg-subtle);
+  --color-hover: var(--bg-hover);
+
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-border: var(--accent-border);
+  --color-accent-text: var(--accent-text);
+  --color-accent-fg: var(--accent-fg);
+
+  --color-mastered: var(--mastered);
+  --color-mastered-bar: var(--mastered-bar);
+  --color-mastered-soft: var(--mastered-soft);
+  --color-mastered-border: var(--mastered-border);
+  --color-mastered-text: var(--mastered-text);
+
+  --color-amber-sem: var(--amber);
+  --color-amber-bar: var(--amber-bar);
+  --color-amber-soft: var(--amber-soft);
+  --color-amber-border: var(--amber-border);
+  --color-amber-text: var(--amber-text);
+
+  --color-rose-sem: var(--rose);
+  --color-rose-bar: var(--rose-bar);
+  --color-rose-soft: var(--rose-soft);
+  --color-rose-border: var(--rose-border);
+  --color-rose-text: var(--rose-text);
 }
 
+:root {
+  color-scheme: light;
+
+  /* Core Surfaces (Light Mode — crisp Linear/Vercel light) */
+  --bg-canvas: #F1F5F9;
+  --bg-header: #FFFFFF;
+  --border-header: #E2E8F0;
+  --bg-surface: #FFFFFF;
+  --bg-surface-elevated: #FFFFFF;
+  --bg-surface-translucent: rgba(255, 255, 255, 0.94);
+  --bg-subtle: #F8FAFC;
+  --bg-hover: #E2E8F0;
+
+  /* Typography */
+  --text-primary: #0F172A;
+  --text-secondary: #334155;
+  --text-muted: #64748B;
+
+  /* Borders */
+  --border-subtle: #E2E8F0;
+  --border-strong: #CBD5E1;
+
+  /* Controlled Primary Accent (Indigo) */
+  --accent: #4F46E5;
+  --accent-hover: #4338CA;
+  --accent-soft: rgba(79, 70, 229, 0.08);
+  --accent-border: rgba(79, 70, 229, 0.28);
+  --accent-text: #4338CA;
+  --accent-fg: #FFFFFF;
+
+  /* Semantic Mastery Palette */
+  --mastered: #059669;
+  --mastered-bar: #10B981;
+  --mastered-soft: rgba(16, 185, 129, 0.10);
+  --mastered-border: rgba(5, 150, 105, 0.34);
+  --mastered-text: #047857;
+
+  --amber: #D97706;
+  --amber-bar: #F59E0B;
+  --amber-soft: rgba(245, 158, 11, 0.11);
+  --amber-border: rgba(217, 119, 6, 0.36);
+  --amber-text: #B45309;
+
+  --rose: #E11D48;
+  --rose-bar: #F43F5E;
+  --rose-soft: rgba(244, 63, 94, 0.09);
+  --rose-border: rgba(225, 29, 72, 0.34);
+  --rose-text: #BE123C;
+
+  /* Effects & Overlays */
+  --backdrop-overlay: rgba(15, 23, 42, 0.42);
+  --glass-bg: rgba(255, 255, 255, 0.72);
+  --glass-border: rgba(148, 163, 184, 0.34);
+  --skeleton-base: #E2E8F0;
+  --skeleton-highlight: rgba(255, 255, 255, 0.72);
+  --canvas-dot: #CBD5E1;
+  --minimap-mask: rgba(241, 245, 249, 0.76);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 14px rgba(15, 23, 42, 0.05);
+  --shadow-elevated: 0 16px 36px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --orbital-glow: rgba(79, 70, 229, 0.16);
+  --orbital-ring: rgba(79, 70, 229, 0.24);
+  --lotus-petal-bg: rgba(79, 70, 229, 0.12);
+  --lotus-petal-border: rgba(79, 70, 229, 0.32);
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* Core Surfaces (Dark Mode — crisp Linear/Vercel dark) */
+  --bg-canvas: #0B1120;
+  --bg-header: #0F172A;
+  --border-header: #1E293B;
+  --bg-surface: #111827;
+  --bg-surface-elevated: #111827;
+  --bg-surface-translucent: rgba(15, 23, 42, 0.94);
+  --bg-subtle: #0F172A;
+  --bg-hover: #1E293B;
+
+  /* Typography */
+  --text-primary: #F1F5F9;
+  --text-secondary: #CBD5E1;
+  --text-muted: #94A3B8;
+
+  /* Borders */
+  --border-subtle: #1F2937;
+  --border-strong: #374151;
+
+  /* Controlled Primary Accent (Indigo) */
+  --accent: #6366F1;
+  --accent-hover: #818CF8;
+  --accent-soft: rgba(99, 102, 241, 0.15);
+  --accent-border: rgba(99, 102, 241, 0.42);
+  --accent-text: #A5B4FC;
+  --accent-fg: #FFFFFF;
+
+  /* Semantic Mastery Palette */
+  --mastered: #34D399;
+  --mastered-bar: #10B981;
+  --mastered-soft: rgba(16, 185, 129, 0.14);
+  --mastered-border: rgba(16, 185, 129, 0.42);
+  --mastered-text: #6EE7B7;
+
+  --amber: #FBBF24;
+  --amber-bar: #F59E0B;
+  --amber-soft: rgba(245, 158, 11, 0.14);
+  --amber-border: rgba(245, 158, 11, 0.42);
+  --amber-text: #FCD34D;
+
+  --rose: #FB7185;
+  --rose-bar: #F43F5E;
+  --rose-soft: rgba(244, 63, 94, 0.14);
+  --rose-border: rgba(244, 63, 94, 0.44);
+  --rose-text: #FDA4AF;
+
+  /* Effects & Overlays */
+  --backdrop-overlay: rgba(2, 6, 23, 0.72);
+  --glass-bg: rgba(17, 24, 39, 0.62);
+  --glass-border: rgba(148, 163, 184, 0.22);
+  --skeleton-base: #1E293B;
+  --skeleton-highlight: rgba(148, 163, 184, 0.16);
+  --canvas-dot: #1E293B;
+  --minimap-mask: rgba(11, 15, 25, 0.78);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 4px 14px rgba(0, 0, 0, 0.28);
+  --shadow-elevated: 0 18px 42px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.34);
+  --orbital-glow: rgba(99, 102, 241, 0.24);
+  --orbital-ring: rgba(129, 140, 248, 0.28);
+  --lotus-petal-bg: rgba(99, 102, 241, 0.16);
+  --lotus-petal-border: rgba(129, 140, 248, 0.38);
+}
+
+html,
 body {
-  background-color: #09090b;
-  color: #f4f4f5;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Smooth theme-aware scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+  border-radius: 9999px;
+}
+
+/* KaTeX theme harmony */
+.katex {
+  font-size: 1.02em;
+  color: inherit;
 }
 
 .katex-display {
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 0.4rem 0;
+  padding: 0.5rem 0.75rem;
+  margin: 0.5rem 0;
+  border-radius: 0.75rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
-.katex {
-  font-size: 1.02em;
+/* React Flow Controls & MiniMap theme bindings */
+.cge-react-flow .react-flow__controls {
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-translucent);
+  box-shadow: var(--shadow-card);
+  border-radius: 0.75rem;
+  overflow: hidden;
+  backdrop-filter: blur(8px);
+}
+
+.cge-react-flow .react-flow__controls-button {
+  background-color: transparent;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  fill: var(--text-secondary);
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.cge-react-flow .react-flow__controls-button:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+  fill: var(--text-primary);
+}
+
+.cge-react-flow .react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+
+.cge-react-flow .react-flow__minimap {
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-translucent);
+  border-radius: 0.75rem;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  backdrop-filter: blur(8px);
+}
+
+.cge-react-flow .react-flow__edge-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Static dashed styling along root_gap prerequisite edges (zero stroke-dashoffset animation to prevent marker flicker) */
+.root-gap-edge-pulse path.react-flow__edge-path {
+  stroke-dasharray: 8 6 !important;
+}
+
+/* GPU-accelerated shimmer skeleton */
+@keyframes shimmer-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.skeleton-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--skeleton-base);
+}
+
+.skeleton-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--skeleton-highlight) 50%,
+    transparent 100%
+  );
+  animation: shimmer-sweep 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+/* OrbitalCore pure transform rotations */
+@keyframes orbital-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes orbital-spin-reverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes orbital-float {
+  0%, 100% {
+    transform: translateY(-4px);
+  }
+  50% {
+    transform: translateY(4px);
+  }
+}
+
+.orbital-ring-cw {
+  animation: orbital-spin 28s linear infinite;
+  will-change: transform;
+}
+
+.orbital-ring-ccw {
+  animation: orbital-spin-reverse 22s linear infinite;
+  will-change: transform;
+}
+
+.orbital-bob {
+  animation: orbital-float 4.5s ease-in-out infinite;
+  will-change: transform;
+}
+
+.orbital-paused {
+  animation-play-state: paused !important;
+}
+
+/* Vertical laser scanning beam for PDF ingestion card */
+@keyframes scan-beam-sweep {
+  0% {
+    transform: translateX(-12%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(112%);
+    opacity: 0;
+  }
+}
+
+.scan-beam-track {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  animation: scan-beam-sweep 2.1s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  will-change: transform, opacity;
+}
+
+/* =====================================================================
+   FLAT-ELEVATED LINEAR / VERCEL CONCEPT NODE CARDS
+   (Zero glass sheen, zero backdrop-blur, zero hover transform)
+   ===================================================================== */
+:root {
+  --node-bg: #FFFFFF;
+  --node-border: #E2E8F0;
+  --node-border-hover: #CBD5E1;
+  --node-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --node-selected-border: #4F46E5;
+  --node-selected-ring: 0 0 0 3px rgba(79, 70, 229, 0.16);
+  --node-trace-border: #E11D48;
+  --node-trace-ring: 0 0 0 3px rgba(225, 29, 72, 0.14);
+}
+
+.dark {
+  --node-bg: #111827;
+  --node-border: #1F2937;
+  --node-border-hover: #374151;
+  --node-shadow: none;
+  --node-selected-border: #6366F1;
+  --node-selected-ring: 0 0 0 3px rgba(99, 102, 241, 0.18);
+  --node-trace-border: #F43F5E;
+  --node-trace-ring: 0 0 0 3px rgba(244, 63, 94, 0.18);
+}
+
+.cge-node-card {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--node-bg);
+  border: 1px solid var(--node-border);
+  border-radius: 0.75rem;
+  box-shadow: var(--node-shadow);
+  transition:
+    border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cge-node-card:hover {
+  border-color: var(--node-border-hover);
+}
+
+.cge-node-card--selected {
+  border: 1.5px solid var(--node-selected-border) !important;
+  box-shadow: var(--node-selected-ring) !important;
+}
+
+.cge-node-card--trace {
+  border: 1.5px solid var(--node-trace-border) !important;
+  box-shadow: var(--node-trace-ring) !important;
+}
+
+.cge-node-card--root-gap {
+  border: 1.5px solid var(--node-trace-border) !important;
+  box-shadow: var(--node-trace-ring) !important;
+}
+
+/* Keep React Flow nodes physically stationary on hover/selection */
+.cge-react-flow .react-flow__node {
+  will-change: auto;
+}
+
+/* Force React Flow layers transparent so ConstellationBackground shows behind the graph in BOTH Light & Dark Mode */
+.cge-react-flow,
+.cge-react-flow .react-flow,
+.cge-react-flow .react-flow__renderer,
+.cge-react-flow .react-flow__pane,
+.cge-react-flow .react-flow__viewport,
+.cge-react-flow .react-flow__background {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+/* Strictly non-interactive edges: stop overlapping edge hitboxes from fighting */
+.cge-react-flow .react-flow__edge,
+.cge-react-flow .react-flow__edge-interaction {
+  pointer-events: none !important;
+}
+
+/* Smooth edge opacity/color transitions (zero filter, zero drop-shadow, zero blur, zero stroke-dashoffset) */
+.cge-react-flow .react-flow__edge {
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cge-react-flow .react-flow__edge path.react-flow__edge-path {
+  transition: stroke 160ms ease, stroke-width 160ms ease;
+}
+
+.cge-edge-idle {
+  opacity: 0.7 !important;
+}
+
+.cge-edge-active {
+  opacity: 1 !important;
+}
+
+.cge-edge-dimmed {
+  opacity: 0.35 !important;
+}
+
+/* =====================================================================
+   CONSTELLATION THEME TOKENS & ANIMATIONS (Light + Dark)
+   Pure CSS + minimal SVG — zero JS loops, zero hover transform
+   ===================================================================== */
+:root {
+  --constellation-base: linear-gradient(155deg, #F2F6FC 0%, #ECF2FA 52%, #E6EEF8 100%);
+  --constellation-nebula-indigo: radial-gradient(circle, rgba(79, 70, 229, 0.08) 0%, rgba(79, 70, 229, 0.03) 44%, transparent 72%);
+  --constellation-nebula-cyan: radial-gradient(circle, rgba(14, 165, 233, 0.065) 0%, rgba(14, 165, 233, 0.025) 45%, transparent 72%);
+  --constellation-arc: rgba(79, 70, 229, 0.09);
+  --node-mastered-border: rgba(5, 150, 105, 0.38);
+  --node-mastered-halo: 0 1px 2px rgba(15, 23, 42, 0.04), 0 0 18px rgba(16, 185, 129, 0.14);
+  --handle-bg: #64748B;
+  --handle-border: #FFFFFF;
+  --handle-halo: 0 0 0 2px rgba(100, 116, 139, 0.12);
+}
+
+.dark {
+  --constellation-base: radial-gradient(ellipse 88% 78% at 50% 42%, #0B1120 0%, #080D1A 56%, #060A14 100%);
+  --constellation-nebula-indigo: radial-gradient(circle, rgba(99, 102, 241, 0.16) 0%, rgba(99, 102, 241, 0.055) 42%, transparent 72%);
+  --constellation-nebula-cyan: radial-gradient(circle, rgba(56, 189, 248, 0.095) 0%, rgba(56, 189, 248, 0.03) 45%, transparent 72%);
+  --constellation-arc: rgba(148, 163, 184, 0.095);
+  --node-mastered-border: rgba(16, 185, 129, 0.42);
+  --node-mastered-halo: 0 0 0 1px rgba(16, 185, 129, 0.14), 0 0 22px rgba(16, 185, 129, 0.16);
+  --handle-bg: #94A3B8;
+  --handle-border: #0B1120;
+  --handle-halo: 0 0 0 2px rgba(148, 163, 184, 0.16);
+}
+
+.constellation-bg {
+  background: var(--constellation-base);
+  transition: opacity 480ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.constellation-bg--dimmed {
+  opacity: 0.25;
+}
+
+.constellation-nebula-indigo {
+  background: var(--constellation-nebula-indigo);
+}
+
+.constellation-nebula-cyan {
+  background: var(--constellation-nebula-cyan);
+}
+
+@keyframes constellation-drift-a {
+  0% {
+    transform: translate3d(-3%, -2%, 0) scale(1);
+  }
+  100% {
+    transform: translate3d(4%, 3%, 0) scale(1.06);
+  }
+}
+
+@keyframes constellation-drift-b {
+  0% {
+    transform: translate3d(3%, 2%, 0) scale(1.02);
+  }
+  100% {
+    transform: translate3d(-4%, -3%, 0) scale(0.96);
+  }
+}
+
+@keyframes constellation-drift-c {
+  0% {
+    transform: translate3d(-2%, 3%, 0) scale(0.98);
+  }
+  100% {
+    transform: translate3d(3%, -2%, 0) scale(1.05);
+  }
+}
+
+.constellation-drift-a {
+  animation: constellation-drift-a 26s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+.constellation-drift-b {
+  animation: constellation-drift-b 32s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+.constellation-drift-c {
+  animation: constellation-drift-c 24s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+@keyframes constellation-orbit-cw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes constellation-orbit-ccw {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+.constellation-orbit-cw {
+  animation: constellation-orbit-cw 90s linear infinite;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.constellation-orbit-ccw {
+  animation: constellation-orbit-ccw 120s linear infinite;
+  transform-origin: center;
+  will-change: transform;
+}
+
+/* Signature OrbitalCore-matched enlarged rings (60s–90s, very low opacity ~6–10%) */
+.constellation-orbital-echo-cw {
+  animation: constellation-orbit-cw 72s linear infinite;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.constellation-orbital-echo-ccw {
+  animation: constellation-orbit-ccw 88s linear infinite;
+  transform-origin: center;
+  will-change: transform;
+}
+
+@keyframes constellation-twinkle-a {
+  0%, 100% {
+    opacity: 0.28;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+@keyframes constellation-twinkle-b {
+  0%, 100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 0.18;
+  }
+}
+
+@keyframes constellation-twinkle-c {
+  0%, 100% {
+    opacity: 0.18;
+  }
+  40% {
+    opacity: 0.78;
+  }
+  80% {
+    opacity: 0.26;
+  }
+}
+
+.constellation-twinkle-a {
+  animation: constellation-twinkle-a 5.6s ease-in-out infinite;
+}
+
+.constellation-twinkle-b {
+  animation: constellation-twinkle-b 7.2s ease-in-out infinite;
+}
+
+.constellation-twinkle-c {
+  animation: constellation-twinkle-c 9.4s ease-in-out infinite;
+}
+
+/* Razor-thin ultra-faint diagonal shooting star every ~16s */
+@keyframes constellation-shooting-star {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(24deg) scaleX(0.4);
+    opacity: 0;
+  }
+  2% {
+    opacity: 0.44;
+  }
+  7.5% {
+    transform: translate3d(62vw, 27vw, 0) rotate(24deg) scaleX(1);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(62vw, 27vw, 0) rotate(24deg) scaleX(1);
+    opacity: 0;
+  }
+}
+
+.constellation-shooting-star {
+  animation: constellation-shooting-star 16s linear infinite;
+  will-change: transform, opacity;
+  opacity: 0;
+}
+
+/* Subtle circular star-point connector handles */
+.cge-star-handle {
+  background-color: var(--handle-bg) !important;
+  border: 1.5px solid var(--handle-border) !important;
+  box-shadow: var(--handle-halo);
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+
+/* Meaningful Mastery Glow: Mastered = refined thin emerald border + soft outer halo only (no tint, no pulse) */
+.cge-node-card--mastered {
+  border-color: var(--node-mastered-border);
+  box-shadow: var(--node-mastered-halo);
+}
+
+.cge-node-card--mastered:hover {
+  border-color: var(--node-mastered-border);
+}
+
+/* In Progress: gentle slow pulse on the small 6px amber status dot only */
+@keyframes beacon-dot-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.36;
+  }
+}
+
+.cge-beacon-dot {
+  animation: beacon-dot-pulse 2.6s ease-in-out infinite;
+}
+
+/* Global reduced-motion respect */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-shimmer::after,
+  .root-gap-edge-pulse path.react-flow__edge-path,
+  .orbital-ring-cw,
+  .orbital-ring-ccw,
+  .orbital-bob,
+  .scan-beam-track,
+  .constellation-drift-a,
+  .constellation-drift-b,
+  .constellation-drift-c,
+  .constellation-orbit-cw,
+  .constellation-orbit-ccw,
+  .constellation-orbital-echo-cw,
+  .constellation-orbital-echo-ccw,
+  .constellation-twinkle-a,
+  .constellation-twinkle-b,
+  .constellation-twinkle-c,
+  .constellation-shooting-star,
+  .cge-beacon-dot {
+    animation: none !important;
+  }
+  .constellation-shooting-star {
+    display: none !important;
+  }
+  .constellation-bg,
+  html,
+  body {
+    transition: none !important;
+  }
 }

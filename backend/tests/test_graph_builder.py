@@ -6,7 +6,7 @@ from uuid import uuid4
 import networkx as nx
 import pytest
 
-from app.core.llm import LLMProvider
+from app.core.llm import LLMProvider, LLMTimeoutError
 from app.schemas.graph import (
     ConceptNodePayload,
     PrerequisiteEdgePayload,
@@ -14,12 +14,15 @@ from app.schemas.graph import (
 )
 from app.schemas.workspace import WorkspaceBKTSettingsOverride
 from app.services.graph_builder import (
+    ExtractedChunk,
     SyllabusExtractionError,
     WorkspaceNotFoundError,
     enforce_dag,
     extract_text_from_pdf,
+    format_chunks_for_extraction,
     get_workspace_graph,
     ingest_syllabus,
+    run_async_ingest_pipeline,
 )
 from tests.conftest import build_pdf_bytes
 
@@ -235,3 +238,255 @@ async def test_zero_unmapped_source_chunks_on_boundary_omission(
     # Boundary chunk mentioning eigenvalue/characteristic polynomial should attach to linear_algebra
     la_node = next(n for n in nodes if n.concept_key == "linear_algebra")
     assert any("eigenvalue" in c.content_text.casefold() for c in la_node.source_chunks)
+
+
+def test_format_chunks_for_extraction_passthrough_and_compression() -> None:
+    """Small docs pass verbatim; oversized docs compress under max_chars keeping headings & indices."""
+    small = [
+        ExtractedChunk(chunk_index=0, page_range="p. 1", content_text="Intro text.", module_hint="Module 1"),
+        ExtractedChunk(chunk_index=1, page_range="p. 2", content_text="Next text.", module_hint="Module 2"),
+    ]
+    assert format_chunks_for_extraction(small, max_chars=2000) == format_chunks_for_extraction(small)
+
+    filler = "Detailed explanatory paragraph covering implementation subtleties. " * 45
+    large = [
+        ExtractedChunk(
+            chunk_index=idx,
+            page_range=f"p. {idx + 1}",
+            content_text=(
+                f"Module {idx + 1}: Core Topic {idx + 1}\n"
+                f"{filler}\n"
+                f"{idx + 1}.2 Synchronization Boundary\n"
+                f"Closing topic transition for unit {idx + 1}."
+            ),
+            module_hint=f"Module {idx + 1}",
+        )
+        for idx in range(8)
+    ]
+    raw_len = len(format_chunks_for_extraction(large))
+    assert raw_len > 20000
+
+    compressed = format_chunks_for_extraction(large, max_chars=3000)
+    assert len(compressed) <= 3000
+    for idx in range(8):
+        assert f"[Chunk {idx} | p. {idx + 1} | Module {idx + 1}]" in compressed
+        assert f"Module {idx + 1}: Core Topic {idx + 1}" in compressed
+        assert f"{idx + 1}.2 Synchronization Boundary" in compressed
+    assert "condensed for graph extraction" in compressed
+
+    # Extreme header-heavy doc stride-samples while keeping first and last chunk within cap
+    many_chunks = [
+        ExtractedChunk(
+            chunk_index=idx,
+            page_range=f"p. {idx + 1}",
+            content_text=f"Section {idx}: Topic content " + ("word " * 120),
+            module_hint=f"Unit {idx} Extended Heading Title For Stride Sampling Check",
+        )
+        for idx in range(60)
+    ]
+    sampled = format_chunks_for_extraction(many_chunks, max_chars=2200)
+    assert len(sampled) <= 2200
+    assert "[Chunk 0 | p. 1" in sampled
+    assert "[Chunk 59 | p. 60" in sampled
+    assert "Sampled " in sampled
+
+
+async def test_run_async_ingest_pipeline_retries_once_on_timeout_and_preserves_full_chunks(
+    monkeypatch, test_settings
+) -> None:
+    """Timeout retry succeeds on attempt 2, persists full source_chunks, and sends capped text."""
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from app.models import Base
+    from app.models.source_chunk import SourceChunk
+    from app.models.workspace import Workspace
+    from app.services import study_pack
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        full_body = "Module 1: Concurrency\n" + ("Threads coordinate via monitors. " * 220)
+        async with session_factory() as session:
+            ws = Workspace(
+                title="Large Java Module",
+                source_filename="large_java.pdf",
+                content_hash="abc123",
+                ingest_status="processing",
+                ingest_progress=10,
+                ingest_stage="Extracting concept graph",
+                enabled_question_types=["mcq"],
+                settings={},
+            )
+            session.add(ws)
+            await session.flush()
+            session.add(
+                SourceChunk(
+                    workspace_id=ws.id,
+                    chunk_index=0,
+                    page_range="pp. 1-4",
+                    content_text=full_body,
+                    module_hint="Module 1: Concurrency",
+                )
+            )
+            await session.commit()
+            ws_id = ws.id
+
+        tight_settings = test_settings.model_copy(
+            update={
+                "max_graph_extract_chars": 2000,
+                "graph_extract_timeout_retries": 1,
+                "graph_extract_retry_backoff_seconds": 0.01,
+            }
+        )
+        ok_payload = SyllabusGraphPayload(
+            title="Large Java Module",
+            nodes=[
+                ConceptNodePayload(
+                    concept_key="concurrency",
+                    name="Concurrency",
+                    description="Threads and monitors.",
+                    source_chunk_indices=[0],
+                )
+            ],
+            edges=[],
+        )
+
+        class _FlakyTimeoutLLM(LLMProvider):
+            def __init__(self) -> None:
+                super().__init__(tight_settings)
+                self.calls = 0
+                self.seen_lens: list[int] = []
+
+            async def generate_structured(
+                self,
+                prompt_name: str,
+                context: dict[str, Any],
+                response_model,
+                thinking_budget: int | None = None,
+                temperature: float | None = None,
+            ):
+                self.calls += 1
+                self.seen_lens.append(len(context["syllabus_text"]))
+                if self.calls == 1:
+                    raise LLMTimeoutError("Gemini API request timed out after 120s.")
+                return response_model.model_validate(ok_payload.model_dump())
+
+        flaky_llm = _FlakyTimeoutLLM()
+        pool_mock = AsyncMock()
+        monkeypatch.setattr(study_pack, "run_workspace_study_pack_pool", pool_mock)
+
+        await run_async_ingest_pipeline(
+            session_factory=session_factory,
+            llm_provider=flaky_llm,
+            settings=tight_settings,
+            workspace_id=ws_id,
+        )
+
+        assert flaky_llm.calls == 2
+        assert all(length <= 2000 for length in flaky_llm.seen_lens)
+        assert pool_mock.await_count == 1
+
+        async with session_factory() as verify_session:
+            saved_ws = await verify_session.get(Workspace, ws_id)
+            assert saved_ws is not None
+            assert saved_ws.ingest_status == "processing"
+            assert saved_ws.ingest_progress == 30
+            assert saved_ws.ingest_error is None
+            saved_chunk = (
+                await verify_session.execute(
+                    select(SourceChunk).where(SourceChunk.workspace_id == ws_id)
+                )
+            ).scalar_one()
+            # Full PDF chunk remains untouched in DB for notes & questions.
+            assert saved_chunk.content_text == full_body
+    finally:
+        await engine.dispose()
+
+
+async def test_run_async_ingest_pipeline_fails_after_timeout_retry_exhausted(
+    test_settings,
+) -> None:
+    """When extract_graph times out on initial try and retry, workspace is marked failed."""
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from app.models import Base
+    from app.models.source_chunk import SourceChunk
+    from app.models.workspace import Workspace
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        async with session_factory() as session:
+            ws = Workspace(
+                title="Timeout PDF",
+                source_filename="timeout.pdf",
+                content_hash="def456",
+                ingest_status="processing",
+                ingest_progress=10,
+                ingest_stage="Extracting concept graph",
+                enabled_question_types=["mcq"],
+                settings={},
+            )
+            session.add(ws)
+            await session.flush()
+            session.add(
+                SourceChunk(
+                    workspace_id=ws.id,
+                    chunk_index=0,
+                    page_range="p. 1",
+                    content_text="Unit 1: Basics",
+                    module_hint="Unit 1",
+                )
+            )
+            await session.commit()
+            ws_id = ws.id
+
+        tight_settings = test_settings.model_copy(
+            update={
+                "graph_extract_timeout_retries": 1,
+                "graph_extract_retry_backoff_seconds": 0.01,
+            }
+        )
+
+        class _AlwaysTimeoutLLM(LLMProvider):
+            def __init__(self) -> None:
+                super().__init__(tight_settings)
+                self.calls = 0
+
+            async def generate_structured(
+                self,
+                prompt_name: str,
+                context: dict[str, Any],
+                response_model,
+                thinking_budget: int | None = None,
+                temperature: float | None = None,
+            ):
+                self.calls += 1
+                raise LLMTimeoutError("Gemini API request timed out after 120s.")
+
+        always_timeout = _AlwaysTimeoutLLM()
+        await run_async_ingest_pipeline(
+            session_factory=session_factory,
+            llm_provider=always_timeout,
+            settings=tight_settings,
+            workspace_id=ws_id,
+        )
+
+        assert always_timeout.calls == 2
+        async with session_factory() as verify_session:
+            saved_ws = await verify_session.get(Workspace, ws_id)
+            assert saved_ws is not None
+            assert saved_ws.ingest_status == "failed"
+            assert saved_ws.ingest_error is not None
+            assert "timed out after 120s" in saved_ws.ingest_error
+    finally:
+        await engine.dispose()

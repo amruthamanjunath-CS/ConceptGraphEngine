@@ -69,11 +69,22 @@ class Settings(BaseSettings):
 
     # Study Pack Builder & Chunking
     source_chunk_max_chars: int = Field(default=4000, ge=500)
+    max_graph_extract_chars: int = Field(default=60000, ge=2000)
+    graph_extract_timeout_retries: int = Field(default=1, ge=0, le=5)
+    graph_extract_retry_backoff_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
     study_pack_concurrency: int = Field(default=3, ge=1, le=10)
     study_pack_max_retries: int = Field(default=2, ge=0, le=5)
     study_pack_retry_backoff_seconds: float = Field(default=1.0, gt=0.0, le=30.0)
     max_questions_per_concept_safety_cap: int = Field(default=25, ge=4, le=100)
     remediation_max_previous_questions: int = Field(default=10, ge=1, le=50)
+    default_generate_more_count: int = Field(default=3, ge=1, le=20)
+    max_generate_more_count: int = Field(default=5, ge=1, le=20)
+    max_reference_paper_chars: int = Field(default=24000, ge=1000)
+    max_reference_summary_chars: int = Field(default=2500, ge=200)
+    max_reference_questions_per_paper: int = Field(default=60, ge=1, le=200)
+    reference_solve_batch_size: int = Field(default=3, ge=1, le=10)
+    max_focus_hint_chars: int = Field(default=400, ge=50)
+    max_existing_questions_for_dedup: int = Field(default=40, ge=1, le=200)
 
     # Keyword-First Grading Thresholds
     short_answer_keyword_pass_ratio: float = Field(default=0.6, gt=0.0, le=1.0)
@@ -83,8 +94,18 @@ class Settings(BaseSettings):
     semantic_check_min_ratio: float = Field(default=0.35, ge=0.0, lt=1.0)
     partial_credit_min_ratio: float = Field(default=0.40, ge=0.0, lt=1.0)
 
-    # Ingestion Limits
+    # Ingestion Limits & Dual-Mode PDF Support
     max_pdf_upload_bytes: int = Field(default=20_971_520, gt=0)
+    min_text_extract_chars: int = Field(default=120, ge=0)
+    max_vision_pdf_pages: int = Field(default=25, ge=1, le=200)
+    max_vision_pdf_mb: int = Field(default=15, ge=1, le=50)
+    syllabus_max_words: int = Field(default=1500, ge=50)
+    syllabus_min_headings: int = Field(default=2, ge=1)
+    syllabus_min_outline_lines: int = Field(default=4, ge=1)
+    syllabus_max_avg_words_per_line: float = Field(default=14.0, gt=0.0)
+    syllabus_min_list_line_ratio: float = Field(default=0.35, ge=0.0, le=1.0)
+    syllabus_max_prose_line_ratio: float = Field(default=0.30, ge=0.0, le=1.0)
+    syllabus_min_words_per_page_for_notes: int = Field(default=180, ge=20)
 
     # Prompts Directory
     prompts_dir: Path = Field(
@@ -132,10 +153,22 @@ class Settings(BaseSettings):
                 parsed = json.loads(stripped)
                 if not isinstance(parsed, list):
                     raise ValueError("CORS_ORIGINS JSON value must be a list of origins.")
-                return [str(origin).strip() for origin in parsed if str(origin).strip()]
-            return [origin.strip() for origin in stripped.split(",") if origin.strip()]
+                return [
+                    str(origin).strip().rstrip("/")
+                    for origin in parsed
+                    if str(origin).strip()
+                ]
+            return [
+                origin.strip().rstrip("/")
+                for origin in stripped.split(",")
+                if origin.strip()
+            ]
         if isinstance(value, list):
-            return [str(origin).strip() for origin in value if str(origin).strip()]
+            return [
+                str(origin).strip().rstrip("/")
+                for origin in value
+                if str(origin).strip()
+            ]
         raise ValueError("CORS_ORIGINS must be a list or comma-separated string.")
 
     @model_validator(mode="after")
@@ -153,6 +186,8 @@ class Settings(BaseSettings):
                 raise ValueError("OLLAMA_MODEL must be set when LLM_PROVIDER=ollama.")
         if self.llm_backoff_max_seconds < self.llm_backoff_base_seconds:
             raise ValueError("LLM_BACKOFF_MAX_SECONDS must be >= LLM_BACKOFF_BASE_SECONDS.")
+        if self.default_generate_more_count > self.max_generate_more_count:
+            raise ValueError("DEFAULT_GENERATE_MORE_COUNT must be <= MAX_GENERATE_MORE_COUNT.")
         return self
 
 

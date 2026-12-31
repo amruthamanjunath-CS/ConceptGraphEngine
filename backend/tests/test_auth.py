@@ -319,3 +319,298 @@ async def test_cross_user_workspace_isolation(test_settings) -> None:
             ).status_code == 404
     finally:
         await engine.dispose()
+
+
+async def test_delete_account_password_verification_cascade_and_reregister(test_settings) -> None:
+    """DELETE /api/auth/me checks password, cascades all owned data, isolates others, invalidates JWT, and frees email."""
+    from uuid import UUID
+
+    from sqlalchemy import func, select
+
+    from app.models.concept_node import ConceptNode
+    from app.models.diagnostic_question import DiagnosticQuestion
+    from app.models.prerequisite_edge import PrerequisiteEdge
+    from app.models.source_chunk import SourceChunk, concept_node_chunks
+    from app.models.user import User
+    from app.models.user_mastery import UserMastery
+    from app.models.workspace import Workspace
+    from app.models.workspace_settings import WorkspaceSettings
+
+    # Confirm ORM FK uses ON DELETE CASCADE matching migration 0006
+    owner_fks = list(Workspace.__table__.c.owner_id.foreign_keys)
+    assert len(owner_fks) == 1
+    assert owner_fks[0].ondelete == "CASCADE"
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection, _connection_record) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    app = create_app(settings_override=test_settings)
+
+    async def _override_db():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = _override_db
+    app.dependency_overrides[get_workspaces_session_factory] = lambda: session_factory
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: _AuthFakeLLMProvider(test_settings)
+
+    alice_pdf = build_pdf_bytes(["Alice syllabus: Root Concept leads to Child Concept."])
+    bob_pdf = build_pdf_bytes(["Bob syllabus: Completely separate course content."])
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # Unauthenticated DELETE /api/auth/me -> 401
+            unauth_del = await client.request(
+                "DELETE", "/api/auth/me", json={"password": "Password123!"}
+            )
+            assert unauth_del.status_code == 401
+
+            alice = (
+                await client.post(
+                    "/api/auth/register",
+                    json={
+                        "email": "alice-del@example.com",
+                        "full_name": "Alice Delete",
+                        "password": "AlicePassword123!",
+                    },
+                )
+            ).json()
+            bob = (
+                await client.post(
+                    "/api/auth/register",
+                    json={
+                        "email": "bob-keep@example.com",
+                        "full_name": "Bob Keep",
+                        "password": "BobPassword123!",
+                    },
+                )
+            ).json()
+            alice_id = UUID(alice["user"]["id"])
+            bob_id = UUID(bob["user"]["id"])
+            alice_headers = {"Authorization": f"Bearer {alice['access_token']}"}
+            bob_headers = {"Authorization": f"Bearer {bob['access_token']}"}
+
+            # Both users ingest a workspace
+            alice_ingest = await client.post(
+                "/api/workspaces/ingest",
+                headers=alice_headers,
+                files={"file": ("alice.pdf", alice_pdf, "application/pdf")},
+            )
+            assert alice_ingest.status_code == 202
+            alice_ws_id = UUID(alice_ingest.json()["workspace_id"])
+
+            bob_ingest = await client.post(
+                "/api/workspaces/ingest",
+                headers=bob_headers,
+                files={"file": ("bob.pdf", bob_pdf, "application/pdf")},
+            )
+            assert bob_ingest.status_code == 202
+            bob_ws_id = UUID(bob_ingest.json()["workspace_id"])
+
+            # Seed UserMastery and concept_node_chunks links for both users
+            from sqlalchemy.orm import selectinload
+
+            async with session_factory() as seed_s:
+                for uid, ws_id in ((alice_id, alice_ws_id), (bob_id, bob_ws_id)):
+                    node = (
+                        await seed_s.execute(
+                            select(ConceptNode)
+                            .where(ConceptNode.workspace_id == ws_id)
+                            .options(selectinload(ConceptNode.source_chunks))
+                        )
+                    ).scalars().first()
+                    chunk = (
+                        await seed_s.execute(
+                            select(SourceChunk).where(SourceChunk.workspace_id == ws_id)
+                        )
+                    ).scalars().first()
+                    assert node is not None
+                    assert chunk is not None
+                    if chunk not in node.source_chunks:
+                        node.source_chunks.append(chunk)
+                    seed_s.add(
+                        UserMastery(
+                            workspace_id=ws_id,
+                            node_id=node.id,
+                            user_id=str(uid),
+                            p_mastery=0.72,
+                            attempts=3,
+                            correct_attempts=2,
+                        )
+                    )
+                await seed_s.commit()
+
+            # Blank password -> 422
+            blank_pw = await client.request(
+                "DELETE",
+                "/api/auth/me",
+                headers=alice_headers,
+                json={"password": ""},
+            )
+            assert blank_pw.status_code == 422
+
+            # Wrong password -> 403 and account + workspace remain intact
+            wrong_pw = await client.request(
+                "DELETE",
+                "/api/auth/me",
+                headers=alice_headers,
+                json={"password": "WrongPassword!"},
+            )
+            assert wrong_pw.status_code == 403
+            assert (await client.get("/api/auth/me", headers=alice_headers)).status_code == 200
+
+            async with session_factory() as check_before:
+                assert (
+                    await check_before.execute(select(func.count(User.id)).where(User.id == alice_id))
+                ).scalar_one() == 1
+                assert (
+                    await check_before.execute(
+                        select(func.count(Workspace.id)).where(Workspace.id == alice_ws_id)
+                    )
+                ).scalar_one() == 1
+
+            # Correct password -> 200 and full cascade for Alice only
+            ok_del = await client.request(
+                "DELETE",
+                "/api/auth/me",
+                headers=alice_headers,
+                json={"password": "AlicePassword123!"},
+            )
+            assert ok_del.status_code == 200
+            assert ok_del.json() == {"deleted": True, "deleted_workspace_count": 1}
+
+            async with session_factory() as check_after:
+                # Alice user & workspace removed
+                assert (
+                    await check_after.execute(select(func.count(User.id)).where(User.id == alice_id))
+                ).scalar_one() == 0
+                assert (
+                    await check_after.execute(
+                        select(func.count(Workspace.id)).where(Workspace.id == alice_ws_id)
+                    )
+                ).scalar_one() == 0
+
+                # Zero orphans across every workspace child table for Alice
+                for model in (
+                    SourceChunk,
+                    ConceptNode,
+                    PrerequisiteEdge,
+                    DiagnosticQuestion,
+                    UserMastery,
+                    WorkspaceSettings,
+                ):
+                    alice_count = (
+                        await check_after.execute(
+                            select(func.count(model.id)).where(model.workspace_id == alice_ws_id)
+                        )
+                    ).scalar_one()
+                    assert alice_count == 0, f"Orphan {model.__tablename__} rows remain for Alice: {alice_count}"
+
+                # Zero mastery/question rows left keyed by Alice's user_id string
+                assert (
+                    await check_after.execute(
+                        select(func.count(UserMastery.id)).where(UserMastery.user_id == str(alice_id))
+                    )
+                ).scalar_one() == 0
+                assert (
+                    await check_after.execute(
+                        select(func.count(DiagnosticQuestion.id)).where(
+                            DiagnosticQuestion.user_id == str(alice_id)
+                        )
+                    )
+                ).scalar_one() == 0
+
+                # Bob's user, workspace, and child rows are untouched
+                assert (
+                    await check_after.execute(select(func.count(User.id)).where(User.id == bob_id))
+                ).scalar_one() == 1
+                assert (
+                    await check_after.execute(
+                        select(func.count(Workspace.id)).where(Workspace.id == bob_ws_id)
+                    )
+                ).scalar_one() == 1
+                for model in (
+                    SourceChunk,
+                    ConceptNode,
+                    PrerequisiteEdge,
+                    DiagnosticQuestion,
+                    UserMastery,
+                    WorkspaceSettings,
+                ):
+                    bob_count = (
+                        await check_after.execute(
+                            select(func.count(model.id)).where(model.workspace_id == bob_ws_id)
+                        )
+                    ).scalar_one()
+                    assert bob_count >= 1, f"Expected Bob's {model.__tablename__} rows to remain"
+
+                # Only Bob's concept_node_chunks link row remains (Alice's was removed)
+                bob_node_ids = (
+                    await check_after.execute(
+                        select(ConceptNode.id).where(ConceptNode.workspace_id == bob_ws_id)
+                    )
+                ).scalars().all()
+                total_join_count = (
+                    await check_after.execute(select(func.count()).select_from(concept_node_chunks))
+                ).scalar_one()
+                bob_join_count = (
+                    await check_after.execute(
+                        select(func.count())
+                        .select_from(concept_node_chunks)
+                        .where(concept_node_chunks.c.concept_node_id.in_(bob_node_ids))
+                    )
+                ).scalar_one()
+                assert bob_join_count >= 1
+                assert total_join_count == bob_join_count
+
+            # Alice's old JWT stops working immediately
+            assert (await client.get("/api/auth/me", headers=alice_headers)).status_code == 401
+            assert (await client.get("/api/workspaces", headers=alice_headers)).status_code == 401
+            assert (
+                await client.request(
+                    "DELETE",
+                    "/api/auth/me",
+                    headers=alice_headers,
+                    json={"password": "AlicePassword123!"},
+                )
+            ).status_code == 401
+
+            # Bob's JWT still works cleanly
+            assert (await client.get("/api/auth/me", headers=bob_headers)).status_code == 200
+
+            # Alice's email can be re-registered cleanly with a brand new user ID and zero workspaces
+            rereg_resp = await client.post(
+                "/api/auth/register",
+                json={
+                    "email": "Alice-Del@Example.com",
+                    "full_name": "Alice Reborn",
+                    "password": "NewPassword456!",
+                },
+            )
+            assert rereg_resp.status_code == 201
+            rereg_data = rereg_resp.json()
+            assert rereg_data["user"]["email"] == "alice-del@example.com"
+            assert UUID(rereg_data["user"]["id"]) != alice_id
+            new_headers = {"Authorization": f"Bearer {rereg_data['access_token']}"}
+            assert (await client.get("/api/workspaces", headers=new_headers)).json() == {
+                "workspaces": []
+            }
+    finally:
+        await engine.dispose()

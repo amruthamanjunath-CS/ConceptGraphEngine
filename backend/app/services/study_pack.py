@@ -2,7 +2,10 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import logging
+import random
+import re
 from typing import Any
 from uuid import UUID
 
@@ -19,7 +22,9 @@ from app.models.diagnostic_question import DiagnosticQuestion
 from app.models.source_chunk import SourceChunk
 from app.models.workspace import Workspace
 from app.schemas.diagnostic import (
+    FormatQuestionsPayload,
     NodeGenerateFormatResponse,
+    NodeGenerateMoreResponse,
     NodePrioritizeResponse,
     NodeRetryPackResponse,
     QuestionType,
@@ -27,7 +32,11 @@ from app.schemas.diagnostic import (
 )
 
 GENERATE_STUDY_PACK_PROMPT_NAME = "generate_study_pack"
+GENERATE_STUDY_PACK_SYLLABUS_PROMPT_NAME = "generate_study_pack_syllabus"
+GENERATE_MORE_QUESTIONS_PROMPT_NAME = "generate_more_questions"
 _MAX_PACK_ERROR_LENGTH = 240
+_STEM_CLEAN_RE = re.compile(r"[^a-z0-9\s]+")
+_DUPLICATE_STEM_SIMILARITY_THRESHOLD = 0.88
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +71,10 @@ def _set_node_pack_error(node: ConceptNode, message: str | None) -> None:
 
 class EmptyGenerationError(Exception):
     """Raised when on-demand question generation cannot produce any usable questions."""
+
+
+class GenerateMoreLimitError(Exception):
+    """Raised when requested generate-more count exceeds MAX_GENERATE_MORE_COUNT."""
 
 
 @dataclass
@@ -124,13 +137,17 @@ def _build_study_pack_context(
     node_by_key: dict[str, ConceptNode],
     requested_formats: list[str],
     settings: Settings,
+    reference_style_summary: str | None = None,
 ) -> dict[str, Any]:
+    module_hint = str((target_node.metadata_json or {}).get("module") or "").strip()
     return {
         "concept_key": target_node.concept_key,
         "concept_name": target_node.name,
         "concept_description": target_node.description or "No additional description.",
+        "module_hint": module_hint or "Course Syllabus",
         "prerequisite_context": _build_prerequisite_context(target_node, dag, node_by_key),
         "requested_formats": ", ".join(requested_formats),
+        "reference_style_summary": (reference_style_summary or "").strip() or "None provided.",
         "max_questions_safety_cap": settings.max_questions_per_concept_safety_cap,
         "mcq_option_count": settings.default_mcq_options_count,
         "source_chunks_text": format_source_chunks_for_prompt(chunks),
@@ -205,6 +222,7 @@ async def build_single_concept_study_pack(
             node_by_key=node_by_key,
             requested_formats=formats,
             settings=settings,
+            reference_style_summary=workspace.reference_style_summary,
         )
 
         # Mark node as building & clear any stale pack_error before calling LLM
@@ -214,7 +232,13 @@ async def build_single_concept_study_pack(
             await session.commit()
 
         user_id_str = str(workspace.owner_id) if workspace.owner_id is not None else "canonical"
-        default_page_range = _fallback_page_range(linked_chunks)
+        is_syllabus_mode = (workspace.source_mode or "notes") == "syllabus"
+        prompt_name = (
+            GENERATE_STUDY_PACK_SYLLABUS_PROMPT_NAME
+            if is_syllabus_mode
+            else GENERATE_STUDY_PACK_PROMPT_NAME
+        )
+        default_page_range = None if is_syllabus_mode else _fallback_page_range(linked_chunks)
 
         max_retries = settings.study_pack_max_retries
         total_attempts = 1 + max_retries
@@ -224,7 +248,7 @@ async def build_single_concept_study_pack(
         for attempt in range(1, total_attempts + 1):
             try:
                 pack = await llm_provider.generate_structured(
-                    prompt_name=GENERATE_STUDY_PACK_PROMPT_NAME,
+                    prompt_name=prompt_name,
                     context=prompt_context,
                     response_model=StudyPackPayload,
                     thinking_budget=settings.gemini_diagnostic_thinking_budget,
@@ -293,7 +317,9 @@ async def build_single_concept_study_pack(
                     accepted_answers=q.accepted_answers,
                     required_keywords=clean_keywords,
                     model_answer=q.model_answer,
-                    source_page_range=q.source_page_range or default_page_range,
+                    source_page_range=(
+                        None if is_syllabus_mode else (q.source_page_range or default_page_range)
+                    ),
                     origin=origin,
                     micro_explanation=q.micro_explanation,
                 )
@@ -673,4 +699,251 @@ async def generate_format_questions_for_node(
         question_type=question_type,
         generated_count=generated_count,
         total_count_for_format=total_count,
+    )
+
+
+def _normalize_stem_for_dedup(text: str) -> str:
+    """Normalize a question stem for deterministic duplicate comparison."""
+    cleaned = _STEM_CLEAN_RE.sub(" ", text.strip().casefold())
+    return " ".join(cleaned.split())
+
+
+def _is_duplicate_stem(
+    candidate_norm: str,
+    existing_norms: list[str],
+    threshold: float = _DUPLICATE_STEM_SIMILARITY_THRESHOLD,
+) -> bool:
+    """Return True if candidate matches or nearly duplicates any existing question stem."""
+    if not candidate_norm:
+        return True
+    for existing in existing_norms:
+        if not existing:
+            continue
+        if candidate_norm == existing:
+            return True
+        if SequenceMatcher(None, candidate_norm, existing).ratio() >= threshold:
+            return True
+    return False
+
+
+def _shuffle_mcq_options(
+    options: list[str],
+    correct_answer: str,
+    rng: random.Random | None = None,
+) -> tuple[list[str], str]:
+    """Shuffle MCQ options uniformly while keeping correct_answer pointing to the exact matching text."""
+    shuffled = list(options)
+    if len(shuffled) >= 2:
+        (rng or random).shuffle(shuffled)
+    return shuffled, correct_answer
+
+
+async def generate_more_questions_for_node(
+    session: AsyncSession,
+    llm_provider: LLMProvider,
+    settings: Settings,
+    workspace_id: UUID,
+    node_id: UUID,
+    question_type: QuestionType,
+    count: int,
+    focus_hint: str | None = None,
+    owner_id: UUID | None = None,
+    rng: random.Random | None = None,
+) -> NodeGenerateMoreResponse:
+    """Generate non-duplicate on-demand questions for one (node, question_type) tab."""
+    if count < 1 or count > settings.max_generate_more_count:
+        raise GenerateMoreLimitError(
+            f"count must be between 1 and {settings.max_generate_more_count}."
+        )
+
+    ws_stmt = (
+        select(Workspace)
+        .where(Workspace.id == workspace_id)
+        .options(
+            selectinload(Workspace.concept_nodes).selectinload(ConceptNode.source_chunks),
+            selectinload(Workspace.prerequisite_edges),
+            selectinload(Workspace.source_chunks),
+        )
+    )
+    if owner_id is not None:
+        ws_stmt = ws_stmt.where(Workspace.owner_id == owner_id)
+    workspace = (await session.execute(ws_stmt)).scalar_one_or_none()
+    if workspace is None:
+        from app.services.graph_builder import WorkspaceNotFoundError
+
+        raise WorkspaceNotFoundError(f"Workspace {workspace_id} not found.")
+
+    target_node = next((n for n in workspace.concept_nodes if n.id == node_id), None)
+    if target_node is None:
+        from app.services.diagnostic import DiagnosticNodeNotFoundError
+
+        raise DiagnosticNodeNotFoundError(f"Concept node {node_id} not found in workspace.")
+
+    source_mode = workspace.source_mode or "notes"
+    is_syllabus_mode = source_mode == "syllabus"
+    linked_chunks = list(target_node.source_chunks) or list(workspace.source_chunks)
+    if not is_syllabus_mode and not linked_chunks:
+        raise EmptyGenerationError(
+            "No saved PDF source chunks found for this workspace (legacy upload). "
+            "Please re-upload the syllabus PDF to generate more questions."
+        )
+
+    user_id_str = (
+        str(owner_id)
+        if owner_id is not None
+        else (str(workspace.owner_id) if workspace.owner_id is not None else "canonical")
+    )
+
+    existing_rows = list(
+        (
+            await session.execute(
+                select(DiagnosticQuestion.question_text)
+                .where(
+                    DiagnosticQuestion.workspace_id == workspace_id,
+                    DiagnosticQuestion.node_id == node_id,
+                    DiagnosticQuestion.user_id == user_id_str,
+                    DiagnosticQuestion.question_type == question_type,
+                )
+                .order_by(DiagnosticQuestion.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    existing_norms = [_normalize_stem_for_dedup(text) for text in existing_rows]
+    prompt_existing_lines = existing_rows[: settings.max_existing_questions_for_dedup]
+    existing_questions_text = (
+        "\n".join(f"- {q.strip()}" for q in prompt_existing_lines if q.strip())
+        if prompt_existing_lines
+        else "None yet."
+    )
+
+    clean_focus = (focus_hint or "").strip()
+    if len(clean_focus) > settings.max_focus_hint_chars:
+        clean_focus = clean_focus[: settings.max_focus_hint_chars].rstrip()
+
+    dag, node_by_key = _load_dag_from_workspace(workspace)
+    module_hint = str((target_node.metadata_json or {}).get("module") or "").strip()
+
+    prompt_context: dict[str, Any] = {
+        "module_hint": module_hint or "Course Syllabus",
+        "concept_key": target_node.concept_key,
+        "concept_name": target_node.name,
+        "concept_description": target_node.description or "No additional description.",
+        "prerequisite_context": _build_prerequisite_context(target_node, dag, node_by_key),
+        "target_question_type": question_type,
+        "requested_count": count,
+        "mcq_option_count": settings.default_mcq_options_count,
+        "source_mode": source_mode,
+        "reference_style_summary": (workspace.reference_style_summary or "").strip()
+        or "None provided.",
+        "focus_hint": clean_focus or "None provided.",
+        "existing_questions": existing_questions_text,
+        "source_chunks_text": format_source_chunks_for_prompt(linked_chunks),
+    }
+
+    batch = await llm_provider.generate_structured(
+        prompt_name=GENERATE_MORE_QUESTIONS_PROMPT_NAME,
+        context=prompt_context,
+        response_model=FormatQuestionsPayload,
+        thinking_budget=settings.gemini_diagnostic_thinking_budget,
+    )
+
+    from app.services.diagnostic import _to_public_question, deduplicate_required_keywords
+
+    default_page_range = None if is_syllabus_mode else _fallback_page_range(linked_chunks)
+    accepted_norms = list(existing_norms)
+    inserted_rows: list[DiagnosticQuestion] = []
+    skipped_duplicates = 0
+
+    for q in batch.questions:
+        if q.question_type != question_type:
+            continue
+        if len(inserted_rows) >= count:
+            break
+        norm_stem = _normalize_stem_for_dedup(q.question_text)
+        if _is_duplicate_stem(norm_stem, accepted_norms):
+            skipped_duplicates += 1
+            continue
+        accepted_norms.append(norm_stem)
+
+        options = list(q.options or [])
+        correct_answer = q.correct_answer
+        if question_type == "mcq":
+            options, correct_answer = _shuffle_mcq_options(options, correct_answer, rng=rng)
+            clean_keywords: list[str] = []
+        else:
+            clean_keywords = deduplicate_required_keywords(q.required_keywords)
+
+        row = DiagnosticQuestion(
+            workspace_id=workspace.id,
+            node_id=target_node.id,
+            user_id=user_id_str,
+            question_type=question_type,
+            question_text=q.question_text.strip(),
+            options=options,
+            correct_answer=correct_answer,
+            accepted_answers=list(q.accepted_answers or []),
+            required_keywords=clean_keywords,
+            model_answer=q.model_answer,
+            source_page_range=(
+                None if is_syllabus_mode else (q.source_page_range or default_page_range)
+            ),
+            origin="on_demand",
+            micro_explanation=q.micro_explanation.strip(),
+        )
+        session.add(row)
+        inserted_rows.append(row)
+
+    if not inserted_rows:
+        readable_fmt = question_type.replace("_", " ")
+        raise EmptyGenerationError(
+            f"No new non-duplicate {readable_fmt} questions could be generated right now. "
+            "Try adding a short focus hint or switching formats."
+        )
+
+    current_formats = list(workspace.enabled_question_types or [])
+    if question_type not in current_formats:
+        current_formats.append(question_type)
+        workspace.enabled_question_types = current_formats
+    workspace.updated_at = utc_now()
+
+    await session.commit()
+    for row in inserted_rows:
+        await session.refresh(row)
+
+    total_for_format = int(
+        (
+            await session.execute(
+                select(func.count(DiagnosticQuestion.id)).where(
+                    DiagnosticQuestion.workspace_id == workspace_id,
+                    DiagnosticQuestion.node_id == node_id,
+                    DiagnosticQuestion.user_id == user_id_str,
+                    DiagnosticQuestion.question_type == question_type,
+                )
+            )
+        ).scalar_one()
+    )
+    total_node_questions = int(
+        (
+            await session.execute(
+                select(func.count(DiagnosticQuestion.id)).where(
+                    DiagnosticQuestion.workspace_id == workspace_id,
+                    DiagnosticQuestion.node_id == node_id,
+                    DiagnosticQuestion.user_id == user_id_str,
+                )
+            )
+        ).scalar_one()
+    )
+
+    return NodeGenerateMoreResponse(
+        workspace_id=workspace_id,
+        node_id=node_id,
+        question_type=question_type,
+        generated_count=len(inserted_rows),
+        total_count_for_format=total_for_format,
+        total_node_questions=total_node_questions,
+        skipped_duplicates=skipped_duplicates,
+        questions=[_to_public_question(row, target_node) for row in inserted_rows],
     )

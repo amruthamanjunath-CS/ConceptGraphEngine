@@ -26,6 +26,11 @@ export interface LoginPayload {
   password: string;
 }
 
+export interface DeleteAccountResponse {
+  deleted: boolean;
+  deleted_workspace_count: number;
+}
+
 export interface WorkspaceBKTSettings {
   p_init: number;
   p_transit: number;
@@ -48,6 +53,8 @@ export interface RemovedEdgeInfo {
 }
 
 export type QuestionType = "mcq" | "short_answer" | "long_answer" | "applied";
+
+export type WorkspaceSourceMode = "notes" | "syllabus";
 
 export const QUESTION_TYPE_LABELS: Record<QuestionType, string> = {
   mcq: "MCQ",
@@ -80,6 +87,9 @@ export interface WorkspaceIngestResponse {
   ingest_status: string;
   ingest_progress: number;
   ingest_stage?: string | null;
+  source_mode?: WorkspaceSourceMode;
+  reference_filename?: string | null;
+  reference_style_summary?: string | null;
   enabled_question_types: QuestionType[];
   node_count: number;
   edge_count: number;
@@ -105,6 +115,9 @@ export interface WorkspaceIngestStatusResponse {
   ingest_progress: number;
   ingest_stage: string | null;
   ingest_error: string | null;
+  source_mode?: WorkspaceSourceMode;
+  reference_filename?: string | null;
+  reference_style_summary?: string | null;
   enabled_question_types: QuestionType[];
   node_count: number;
   edge_count: number;
@@ -141,6 +154,17 @@ export interface NodeGenerateFormatResponse {
   total_count_for_format: number;
 }
 
+export interface NodeGenerateMoreResponse {
+  workspace_id: string;
+  node_id: string;
+  question_type: QuestionType;
+  generated_count: number;
+  total_count_for_format: number;
+  total_node_questions: number;
+  skipped_duplicates: number;
+  questions: DiagnosticQuestionPublic[];
+}
+
 export interface ConceptNode {
   id: string;
   concept_key: string;
@@ -173,6 +197,9 @@ export interface WorkspaceGraphResponse {
   ingest_status?: string;
   ingest_progress?: number;
   ingest_stage?: string | null;
+  source_mode?: WorkspaceSourceMode;
+  reference_filename?: string | null;
+  reference_style_summary?: string | null;
   enabled_question_types?: QuestionType[];
   settings: WorkspaceBKTSettings;
   nodes: ConceptNode[];
@@ -189,6 +216,9 @@ export interface WorkspaceSummary {
   is_public?: boolean;
   ingest_status?: string;
   ingest_progress?: number;
+  source_mode?: WorkspaceSourceMode;
+  reference_filename?: string | null;
+  reference_style_summary?: string | null;
   enabled_question_types?: QuestionType[];
   node_count: number;
   edge_count: number;
@@ -204,6 +234,7 @@ export interface WorkspaceListResponse {
 export interface PublicWorkspaceSummary {
   workspace_id: string;
   title: string;
+  source_mode?: WorkspaceSourceMode;
   node_count: number;
   edge_count: number;
   cached_question_count: number;
@@ -244,6 +275,37 @@ export interface WorkspaceSettingsUpdateResponse {
 export interface WorkspaceDeleteResponse {
   workspace_id: string;
   deleted: boolean;
+}
+
+export type ReferenceQuestionStatus = "pending" | "solved" | "failed";
+
+export interface ReferenceQuestion {
+  id: string;
+  workspace_id: string;
+  question_label: string;
+  marks: string | null;
+  question_text: string;
+  solution_markdown: string | null;
+  status: ReferenceQuestionStatus;
+  display_order: number;
+  created_at: string;
+}
+
+export interface ReferenceQuestionListResponse {
+  workspace_id: string;
+  reference_filename: string | null;
+  total_count: number;
+  solved_count: number;
+  pending_count: number;
+  failed_count: number;
+  questions: ReferenceQuestion[];
+}
+
+export interface ReferenceQuestionSolveResponse {
+  question: ReferenceQuestion;
+  cached: boolean;
+  solved_count: number;
+  total_count: number;
 }
 
 export interface DiagnosticNextRequest {
@@ -457,6 +519,17 @@ export async function getCurrentUser(): Promise<AuthUser> {
   });
 }
 
+export async function deleteAccount(
+  password: string
+): Promise<DeleteAccountResponse> {
+  const baseUrl = getPublicApiUrl();
+  return requestJson<DeleteAccountResponse>(`${baseUrl}/api/auth/me`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+}
+
 export async function listWorkspaces(): Promise<WorkspaceListResponse> {
   const baseUrl = getPublicApiUrl();
   return requestJson<WorkspaceListResponse>(`${baseUrl}/api/workspaces`, {
@@ -467,6 +540,8 @@ export async function listWorkspaces(): Promise<WorkspaceListResponse> {
 
 export async function ingestSyllabus(params: {
   file: File;
+  referenceFile?: File | null;
+  questionFocusHint?: string;
   title?: string;
   settingsOverride?: WorkspaceBKTSettingsOverride;
   questionTypes?: QuestionType[];
@@ -474,6 +549,12 @@ export async function ingestSyllabus(params: {
   const baseUrl = getPublicApiUrl();
   const formData = new FormData();
   formData.append("file", params.file);
+  if (params.referenceFile) {
+    formData.append("reference_file", params.referenceFile);
+  }
+  if (params.questionFocusHint && params.questionFocusHint.trim()) {
+    formData.append("question_focus_hint", params.questionFocusHint.trim());
+  }
   if (params.title && params.title.trim()) {
     formData.append("title", params.title.trim());
   }
@@ -545,6 +626,32 @@ export async function generateNodeFormatQuestions(
   );
 }
 
+export async function generateMoreNodeQuestions(
+  workspaceId: string,
+  nodeId: string,
+  payload: {
+    question_type: QuestionType;
+    count?: number;
+    focus_hint?: string;
+  }
+): Promise<NodeGenerateMoreResponse> {
+  const baseUrl = getPublicApiUrl();
+  return requestJson<NodeGenerateMoreResponse>(
+    `${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/nodes/${encodeURIComponent(nodeId)}/generate-more`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question_type: payload.question_type,
+        count: payload.count ?? 3,
+        ...(payload.focus_hint && payload.focus_hint.trim()
+          ? { focus_hint: payload.focus_hint.trim() }
+          : {}),
+      }),
+    }
+  );
+}
+
 export async function getWorkspaceGraph(
   workspaceId: string
 ): Promise<WorkspaceGraphResponse> {
@@ -594,6 +701,32 @@ export async function deleteWorkspace(
     `${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}`,
     {
       method: "DELETE",
+    }
+  );
+}
+
+export async function listReferenceQuestions(
+  workspaceId: string
+): Promise<ReferenceQuestionListResponse> {
+  const baseUrl = getPublicApiUrl();
+  return requestJson<ReferenceQuestionListResponse>(
+    `${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/reference-questions`,
+    {
+      method: "GET",
+      cache: "no-store",
+    }
+  );
+}
+
+export async function solveReferenceQuestion(
+  workspaceId: string,
+  questionId: string
+): Promise<ReferenceQuestionSolveResponse> {
+  const baseUrl = getPublicApiUrl();
+  return requestJson<ReferenceQuestionSolveResponse>(
+    `${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/reference-questions/${encodeURIComponent(questionId)}/solve`,
+    {
+      method: "POST",
     }
   );
 }

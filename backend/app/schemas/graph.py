@@ -6,7 +6,20 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.schemas.workspace import WorkspaceBKTSettings
+from app.schemas.workspace import WorkspaceBKTSettings, WorkspaceSourceMode
+
+
+class ExtractedPdfPage(BaseModel):
+    """One page of text transcribed from a scanned/image-only PDF via multimodal LLM."""
+
+    page_number: int = Field(ge=1)
+    text: str = Field(default="")
+
+
+class ExtractedPdfDocumentPayload(BaseModel):
+    """Structured OCR/text extraction result for a scanned/image-only PDF."""
+
+    pages: list[ExtractedPdfPage] = Field(default_factory=list)
 
 
 class ConceptNodePayload(BaseModel):
@@ -114,6 +127,9 @@ class GraphResponse(BaseModel):
     ingest_status: str = "completed"
     ingest_progress: int = 100
     ingest_stage: str | None = None
+    source_mode: WorkspaceSourceMode = "notes"
+    reference_filename: str | None = None
+    reference_style_summary: str | None = None
     enabled_question_types: list[str] = Field(default_factory=list)
     settings: WorkspaceBKTSettings
     nodes: list[ConceptNodeRead]

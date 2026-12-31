@@ -998,6 +998,7 @@ async def generate_remediation_question_task(
                 "user_answer": user_answer,
                 "missing_keywords": ", ".join(missing_keywords) if missing_keywords else "Core concept reasoning",
                 "previous_questions": previous_questions,
+                "reference_style_summary": (workspace.reference_style_summary or "").strip() or "None provided.",
                 "source_chunks_text": format_source_chunks_for_prompt(chunks),
             }
 
@@ -1020,7 +1021,11 @@ async def generate_remediation_question_task(
                     accepted_answers=generated.accepted_answers,
                     required_keywords=generated.required_keywords,
                     model_answer=generated.model_answer,
-                    source_page_range=generated.source_page_range,
+                    source_page_range=(
+                        None
+                        if (workspace.source_mode or "notes") == "syllabus"
+                        else generated.source_page_range
+                    ),
                     origin="remediation",
                     micro_explanation=generated.micro_explanation,
                 )

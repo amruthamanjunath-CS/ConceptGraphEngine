@@ -1,12 +1,15 @@
 "use client";
 
+import { motion } from "framer-motion";
 import { Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { AuthCard } from "@/components/AuthCard";
+import { AuthSkeleton } from "@/components/Skeleton";
 import { ApiError, getCurrentUser, loginUser } from "@/lib/api";
 import { getAuthToken, setAuthToken } from "@/lib/auth";
+import { buttonTap } from "@/lib/motion";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -59,23 +62,19 @@ export default function LoginPage() {
   }
 
   if (checkingSession) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-zinc-950 text-zinc-400">
-        <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
-      </div>
-    );
+    return <AuthSkeleton />;
   }
 
   return (
     <AuthCard
       title="Welcome back"
-      subtitle="Sign in to access your concept graphs and mastery progress."
+      subtitle="Sign in to access your topic maps and study progress."
       footer={
         <>
           Don&apos;t have an account?{" "}
           <Link
             href="/signup"
-            className="font-medium text-sky-400 transition hover:text-sky-300"
+            className="font-medium text-accent-text transition hover:underline"
           >
             Create one
           </Link>
@@ -86,7 +85,7 @@ export default function LoginPage() {
         {error && (
           <div
             role="alert"
-            className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-300"
+            className="rounded-xl border border-rose-border bg-rose-soft px-3.5 py-2.5 text-sm text-rose-text"
           >
             {error}
           </div>
@@ -95,7 +94,7 @@ export default function LoginPage() {
         <div className="space-y-1.5">
           <label
             htmlFor="login-email"
-            className="block text-xs font-medium text-zinc-300"
+            className="block text-xs font-medium text-secondary"
           >
             Email
           </label>
@@ -107,14 +106,14 @@ export default function LoginPage() {
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="you@example.com"
-            className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 transition focus:border-sky-500 focus:outline-none"
+            className="w-full rounded-xl border border-border-strong bg-subtle px-3.5 py-2.5 text-sm text-primary placeholder:text-muted/70 transition focus:border-accent focus:outline-none"
           />
         </div>
 
         <div className="space-y-1.5">
           <label
             htmlFor="login-password"
-            className="block text-xs font-medium text-zinc-300"
+            className="block text-xs font-medium text-secondary"
           >
             Password
           </label>
@@ -126,31 +125,32 @@ export default function LoginPage() {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Enter your password"
-            className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 transition focus:border-sky-500 focus:outline-none"
+            className="w-full rounded-xl border border-border-strong bg-subtle px-3.5 py-2.5 text-sm text-primary placeholder:text-muted/70 transition focus:border-accent focus:outline-none"
           />
         </div>
 
-        <button
+        <motion.button
           type="submit"
+          whileTap={buttonTap}
           disabled={submitting}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60"
+          className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-accent-fg transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
         >
           {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
           {submitting ? "Signing in..." : "Sign In"}
-        </button>
+        </motion.button>
 
         <div className="relative py-1">
           <div className="absolute inset-0 flex items-center">
-            <div className="w-full border-t border-zinc-800" />
+            <div className="w-full border-t border-border-subtle" />
           </div>
           <div className="relative flex justify-center text-[11px] uppercase tracking-wider">
-            <span className="bg-zinc-900 px-2 text-zinc-500">or</span>
+            <span className="bg-surface px-2 text-muted">or</span>
           </div>
         </div>
 
         <Link
           href="/explore"
-          className="flex w-full items-center justify-center rounded-xl border border-zinc-700 bg-zinc-950 px-4 py-2.5 text-sm font-medium text-zinc-200 transition hover:border-sky-500/60 hover:bg-zinc-800 hover:text-zinc-100"
+          className="flex w-full items-center justify-center rounded-xl border border-border-subtle bg-subtle px-4 py-2.5 text-sm font-medium text-secondary transition hover:border-accent-border hover:bg-hover hover:text-primary"
         >
           Try as Guest (No Sign-Up)
         </Link>

@@ -32,11 +32,17 @@ from app.models.user import User
 from app.schemas.diagnostic import (
     NodeGenerateFormatRequest,
     NodeGenerateFormatResponse,
+    NodeGenerateMoreRequest,
+    NodeGenerateMoreResponse,
     NodePrioritizeResponse,
     NodeRetryPackResponse,
     SUPPORTED_QUESTION_TYPES,
 )
 from app.schemas.graph import GraphResponse
+from app.schemas.reference_paper import (
+    ReferenceQuestionListResponse,
+    ReferenceQuestionSolveResponse,
+)
 from app.schemas.workspace import (
     WorkspaceBKTSettingsOverride,
     WorkspaceDeleteResponse,
@@ -48,6 +54,11 @@ from app.schemas.workspace import (
     WorkspaceSettingsUpdateResponse,
 )
 from app.services.diagnostic import DiagnosticNodeNotFoundError
+from app.services.reference_paper import (
+    ReferenceQuestionNotFoundError,
+    list_reference_questions,
+    solve_reference_question,
+)
 from app.services.graph_builder import (
     SyllabusExtractionError,
     WorkspaceNotFoundError,
@@ -62,8 +73,10 @@ from app.services.graph_builder import (
 )
 from app.services.study_pack import (
     EmptyGenerationError,
+    GenerateMoreLimitError,
     build_single_concept_study_pack,
     generate_format_questions_for_node,
+    generate_more_questions_for_node,
     prioritize_node_study_pack,
     retry_node_study_pack,
 )
@@ -128,6 +141,8 @@ async def ingest_workspace_syllabus(
     response: Response,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    reference_file: UploadFile | None = File(default=None),
+    question_focus_hint: str | None = Form(default=None),
     title: str | None = Form(default=None),
     settings_json: str | None = Form(default=None),
     question_types_json: str | None = Form(default=None),
@@ -146,6 +161,22 @@ async def ingest_workspace_syllabus(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="Only PDF files are supported for syllabus ingestion.",
         )
+
+    reference_filename: str | None = None
+    reference_pdf_bytes: bytes | None = None
+    if reference_file is not None and (reference_file.filename or "").strip():
+        reference_filename = reference_file.filename or "reference_paper.pdf"
+        ref_is_pdf_ext = reference_filename.lower().endswith(".pdf")
+        ref_is_pdf_mime = (reference_file.content_type or "").lower() in PDF_MIME_TYPES
+        if not (ref_is_pdf_ext or ref_is_pdf_mime):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Only PDF files are supported for the optional reference question paper.",
+            )
+        reference_pdf_bytes = await reference_file.read()
+        if not reference_pdf_bytes:
+            reference_pdf_bytes = None
+            reference_filename = None
 
     bkt_overrides: WorkspaceBKTSettingsOverride | None = None
     if settings_json is not None and settings_json.strip():
@@ -170,6 +201,10 @@ async def ingest_workspace_syllabus(
             bkt_overrides=bkt_overrides,
             enabled_question_types=enabled_formats,
             owner_id=current_user.id,
+            llm_provider=llm_provider,
+            reference_pdf_bytes=reference_pdf_bytes,
+            reference_filename=reference_filename,
+            question_focus_hint=question_focus_hint,
         )
     except SyllabusExtractionError as exc:
         raise HTTPException(
@@ -346,6 +381,64 @@ async def generate_workspace_node_format(
         ) from exc
 
 
+@router.post(
+    "/{workspace_id}/nodes/{node_id}/generate-more",
+    response_model=NodeGenerateMoreResponse,
+)
+async def generate_more_workspace_node_questions(
+    workspace_id: UUID,
+    node_id: UUID,
+    payload: NodeGenerateMoreRequest,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+    llm_provider: LLMProvider = Depends(get_llm_dependency),
+) -> NodeGenerateMoreResponse:
+    """On-demand generation of additional non-duplicate questions inside a topic format tab."""
+    try:
+        return await generate_more_questions_for_node(
+            session=session,
+            llm_provider=llm_provider,
+            settings=settings,
+            workspace_id=workspace_id,
+            node_id=node_id,
+            question_type=payload.question_type,
+            count=payload.count,
+            focus_hint=payload.focus_hint,
+            owner_id=current_user.id,
+        )
+    except GenerateMoreLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except (WorkspaceNotFoundError, DiagnosticNodeNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except EmptyGenerationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except LLMRateLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    except LLMTimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=str(exc),
+        ) from exc
+    except LLMError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+
 @router.get("", response_model=WorkspaceListResponse)
 async def read_workspaces(
     current_user: User = Depends(get_current_user),
@@ -434,5 +527,72 @@ async def remove_workspace(
     except WorkspaceNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/{workspace_id}/reference-questions",
+    response_model=ReferenceQuestionListResponse,
+)
+async def read_reference_questions(
+    workspace_id: UUID,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> ReferenceQuestionListResponse:
+    """List extracted reference/PYQ questions and cached exam-ready solutions in display order."""
+    try:
+        return await list_reference_questions(
+            session=session,
+            workspace_id=workspace_id,
+            owner_id=current_user.id,
+        )
+    except WorkspaceNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/{workspace_id}/reference-questions/{question_id}/solve",
+    response_model=ReferenceQuestionSolveResponse,
+)
+async def solve_workspace_reference_question(
+    workspace_id: UUID,
+    question_id: UUID,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+    llm_provider: LLMProvider = Depends(get_llm_dependency),
+) -> ReferenceQuestionSolveResponse:
+    """Solve one reference/PYQ question (or return cached solution if already solved)."""
+    try:
+        return await solve_reference_question(
+            session=session,
+            llm_provider=llm_provider,
+            settings=settings,
+            workspace_id=workspace_id,
+            question_id=question_id,
+            owner_id=current_user.id,
+        )
+    except (WorkspaceNotFoundError, ReferenceQuestionNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except LLMRateLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    except LLMTimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=str(exc),
+        ) from exc
+    except LLMError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         ) from exc

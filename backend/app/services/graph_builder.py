@@ -1,5 +1,7 @@
 """Syllabus PDF parsing, source chunking, SHA-256 dedup, DAG enforcement, and Postgres persistence."""
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import hashlib
 import logging
@@ -13,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from app.core.config import Settings
-from app.core.llm import LLMProvider
+from app.core.llm import LLMError, LLMProvider, LLMTimeoutError
 from app.models.base import utc_now
 from app.models.concept_node import ConceptNode
 from app.models.diagnostic_question import DiagnosticQuestion
@@ -31,6 +33,7 @@ from app.schemas.diagnostic import (
 from app.schemas.graph import (
     ConceptNodePayload,
     ConceptNodeRead,
+    ExtractedPdfDocumentPayload,
     GraphResponse,
     PrerequisiteEdgePayload,
     PrerequisiteEdgeRead,
@@ -41,6 +44,7 @@ from app.schemas.workspace import (
     NodePackStatusRead,
     PublicWorkspaceListResponse,
     PublicWorkspaceSummary,
+    ReferencePaperStylePayload,
     RemovedEdgeInfo,
     WorkspaceBKTSettings,
     WorkspaceBKTSettingsOverride,
@@ -51,10 +55,15 @@ from app.schemas.workspace import (
     WorkspaceMasteryResponse,
     WorkspaceSettingsUpdateRequest,
     WorkspaceSettingsUpdateResponse,
+    WorkspaceSourceMode,
     WorkspaceSummary,
 )
 
 EXTRACT_GRAPH_PROMPT_NAME = "extract_graph"
+EXTRACT_GRAPH_SYLLABUS_PROMPT_NAME = "extract_graph_syllabus"
+EXTRACT_PDF_TEXT_PROMPT_NAME = "extract_pdf_text"
+ANALYZE_REFERENCE_PAPER_PROMPT_NAME = "analyze_reference_paper"
+_BYTES_PER_MB = 1_048_576
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +71,15 @@ _HEADING_PATTERN = re.compile(
     r"^(?:(?:module|unit|chapter|section|week|part)\s+[\dIVXivx]+[:.\-–\s]*.*|\d+(?:\.\d+)*\s+[A-Z].{2,80})$",
     re.IGNORECASE,
 )
+_SYLLABUS_LINE_HEADING_PATTERN = re.compile(
+    r"^(?:syllabus|course\s+outcomes?|course\s+objectives?|learning\s+outcomes?|module\s+[\dIVXivx]+|unit\s+[\dIVXivx]+|week\s+[\dIVXivx]+|chapter\s+[\dIVXivx]+|part\s+[\dIVXivx]+|section\s+[\dIVXivx]+)\b",
+    re.IGNORECASE,
+)
+_LIST_LINE_PATTERN = re.compile(
+    r"^(?:[-*•◦▪‣]\s+|\d+[.)]\s+|[a-zA-Z][.)]\s+|[ivxlcdmIVXLCDM]+[.)]\s+)"
+)
 _WORD_PATTERN = re.compile(r"[a-z0-9]{3,}")
+_USABLE_WORD_PATTERN = re.compile(r"[A-Za-z0-9]{2,}")
 
 
 @dataclass(frozen=True)
@@ -145,12 +162,11 @@ def extract_text_from_pdf(pdf_bytes: bytes, max_bytes: int) -> str:
     return extracted
 
 
-def extract_source_chunks_from_pdf(
+def _open_and_extract_pdf_pages(
     pdf_bytes: bytes,
     max_bytes: int,
-    max_chunk_chars: int = 4000,
-) -> list[ExtractedChunk]:
-    """Extract indexed, page-range tagged chunks from a PDF using PyMuPDF."""
+) -> tuple[list[tuple[int, str]], int]:
+    """Validate raw PDF bytes and extract non-empty (page_number, text) pairs + total page count."""
     if not pdf_bytes:
         raise SyllabusExtractionError("Uploaded PDF file is empty.")
     if len(pdf_bytes) > max_bytes:
@@ -165,6 +181,7 @@ def extract_source_chunks_from_pdf(
 
     page_entries: list[tuple[int, str]] = []
     try:
+        page_count = len(document)
         for idx, page in enumerate(document, start=1):
             page_text = page.get_text("text").strip()
             if page_text:
@@ -172,9 +189,14 @@ def extract_source_chunks_from_pdf(
     finally:
         document.close()
 
-    if not page_entries:
-        raise SyllabusExtractionError("Uploaded PDF contains no extractable text.")
+    return page_entries, page_count
 
+
+def _extract_chunks_from_page_entries(
+    page_entries: list[tuple[int, str]],
+    max_chunk_chars: int = 4000,
+) -> list[ExtractedChunk]:
+    """Group (page_number, text) tuples into page-range tagged ExtractedChunk instances."""
     chunks: list[ExtractedChunk] = []
     buffer_texts: list[str] = []
     buffer_len = 0
@@ -205,7 +227,6 @@ def extract_source_chunks_from_pdf(
         if len(page_text) > max_chunk_chars:
             if buffer_texts:
                 _flush()
-            # Split oversized single page cleanly on paragraph boundaries when possible
             offset = 0
             while offset < len(page_text):
                 slice_end = min(len(page_text), offset + max_chunk_chars)
@@ -241,15 +262,592 @@ def extract_source_chunks_from_pdf(
     return chunks
 
 
-def format_chunks_for_extraction(chunks: list[SourceChunk] | list[ExtractedChunk]) -> str:
-    """Render indexed chunks with headers for the deterministic extract_graph prompt."""
-    blocks: list[str] = []
-    for chunk in chunks:
-        hint = f" | {chunk.module_hint}" if chunk.module_hint else ""
-        blocks.append(
-            f"[Chunk {chunk.chunk_index} | {chunk.page_range}{hint}]\n{chunk.content_text}"
+def extract_source_chunks_from_pdf(
+    pdf_bytes: bytes,
+    max_bytes: int,
+    max_chunk_chars: int = 4000,
+) -> list[ExtractedChunk]:
+    """Extract indexed, page-range tagged chunks from a PDF using PyMuPDF."""
+    page_entries, _page_count = _open_and_extract_pdf_pages(pdf_bytes, max_bytes=max_bytes)
+    if not page_entries:
+        raise SyllabusExtractionError("Uploaded PDF contains no extractable text.")
+    return _extract_chunks_from_page_entries(page_entries, max_chunk_chars=max_chunk_chars)
+
+
+async def extract_source_chunks_with_fallback(
+    pdf_bytes: bytes,
+    filename: str,
+    settings: Settings,
+    llm_provider: LLMProvider | None = None,
+) -> tuple[list[ExtractedChunk], int, bool]:
+    """Extract PDF chunks via PyMuPDF, falling back to Gemini multimodal PDF reading when sparse.
+
+    Returns (chunks, page_count, used_vision_fallback).
+    """
+    page_entries, page_count = _open_and_extract_pdf_pages(
+        pdf_bytes,
+        max_bytes=settings.max_pdf_upload_bytes,
+    )
+    pymupdf_combined = "\n\n".join(text for _, text in page_entries).strip()
+    pymupdf_chars = len(pymupdf_combined)
+    pymupdf_words = len(_USABLE_WORD_PATTERN.findall(pymupdf_combined))
+
+    if pymupdf_chars >= settings.min_text_extract_chars and pymupdf_words > 0:
+        return (
+            _extract_chunks_from_page_entries(
+                page_entries,
+                max_chunk_chars=settings.source_chunk_max_chars,
+            ),
+            page_count,
+            False,
         )
-    return "\n\n".join(blocks)
+
+    if llm_provider is not None:
+        max_vision_bytes = settings.max_vision_pdf_mb * _BYTES_PER_MB
+        if len(pdf_bytes) > max_vision_bytes:
+            if pymupdf_words > 0:
+                logger.warning(
+                    "Sparse PDF text (%d chars) for %s exceeds MAX_VISION_PDF_MB=%d; keeping PyMuPDF text.",
+                    pymupdf_chars,
+                    filename,
+                    settings.max_vision_pdf_mb,
+                )
+                return (
+                    _extract_chunks_from_page_entries(
+                        page_entries,
+                        max_chunk_chars=settings.source_chunk_max_chars,
+                    ),
+                    page_count,
+                    False,
+                )
+            raise SyllabusExtractionError(
+                f"Scanned PDF exceeds the {settings.max_vision_pdf_mb} MB limit for visual reading."
+            )
+
+        if page_count > settings.max_vision_pdf_pages:
+            if pymupdf_words > 0:
+                logger.warning(
+                    "Sparse PDF text (%d chars) for %s has %d pages (> MAX_VISION_PDF_PAGES=%d); keeping PyMuPDF text.",
+                    pymupdf_chars,
+                    filename,
+                    page_count,
+                    settings.max_vision_pdf_pages,
+                )
+                return (
+                    _extract_chunks_from_page_entries(
+                        page_entries,
+                        max_chunk_chars=settings.source_chunk_max_chars,
+                    ),
+                    page_count,
+                    False,
+                )
+            raise SyllabusExtractionError(
+                f"Scanned PDF has {page_count} pages, exceeding the {settings.max_vision_pdf_pages}-page limit for visual reading."
+            )
+
+        logger.info(
+            "PyMuPDF extracted only %d chars from %s (threshold=%d); falling back to Gemini PDF reading (%d pages, %d bytes).",
+            pymupdf_chars,
+            filename,
+            settings.min_text_extract_chars,
+            page_count,
+            len(pdf_bytes),
+        )
+        try:
+            doc_payload = await llm_provider.extract_text_from_pdf_bytes(
+                pdf_bytes=pdf_bytes,
+                prompt_name=EXTRACT_PDF_TEXT_PROMPT_NAME,
+                context={"filename": filename, "page_count": page_count},
+                response_model=ExtractedPdfDocumentPayload,
+            )
+            vision_entries = sorted(
+                [
+                    (p.page_number, p.text.strip())
+                    for p in doc_payload.pages
+                    if p.text and p.text.strip()
+                ],
+                key=lambda item: item[0],
+            )
+            vision_combined = "\n\n".join(text for _, text in vision_entries).strip()
+            if _USABLE_WORD_PATTERN.search(vision_combined):
+                return (
+                    _extract_chunks_from_page_entries(
+                        vision_entries,
+                        max_chunk_chars=settings.source_chunk_max_chars,
+                    ),
+                    page_count,
+                    True,
+                )
+        except LLMError as exc:
+            if pymupdf_words > 0:
+                logger.warning(
+                    "Gemini PDF fallback failed for %s (%s); keeping PyMuPDF text (%d words).",
+                    filename,
+                    exc,
+                    pymupdf_words,
+                )
+                return (
+                    _extract_chunks_from_page_entries(
+                        page_entries,
+                        max_chunk_chars=settings.source_chunk_max_chars,
+                    ),
+                    page_count,
+                    False,
+                )
+            raise SyllabusExtractionError(
+                f"Uploaded PDF has no extractable text and visual PDF reading failed: {exc}"
+            ) from exc
+
+    if pymupdf_words > 0:
+        return (
+            _extract_chunks_from_page_entries(
+                page_entries,
+                max_chunk_chars=settings.source_chunk_max_chars,
+            ),
+            page_count,
+            False,
+        )
+
+    raise SyllabusExtractionError(
+        "Uploaded PDF contains no extractable words or topics."
+    )
+
+
+async def analyze_reference_paper_style(
+    settings: Settings,
+    llm_provider: LLMProvider | None,
+    reference_pdf_bytes: bytes | None = None,
+    reference_filename: str | None = None,
+    question_focus_hint: str | None = None,
+    raw_reference_text: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract and distill a compact exam-style summary from an optional PYQ PDF and/or focus hint.
+
+    Uses PyMuPDF first and reuses Gemini multimodal PDF extraction when scanned/image-only.
+    Returns (reference_filename, reference_style_summary).
+    """
+    clean_hint = (question_focus_hint or "").strip()
+    if len(clean_hint) > settings.max_focus_hint_chars:
+        clean_hint = clean_hint[: settings.max_focus_hint_chars].rstrip()
+
+    has_pdf = bool(reference_pdf_bytes)
+    if not has_pdf and not clean_hint:
+        return None, None
+
+    if not has_pdf:
+        return None, f"Student focus preference: {clean_hint}"[: settings.max_reference_summary_chars]
+
+    assert reference_pdf_bytes is not None
+    clean_ref_name = ((reference_filename or "reference_paper.pdf").strip() or "reference_paper.pdf")[:255]
+
+    if raw_reference_text is None:
+        chunks, _page_count, used_vision = await extract_source_chunks_with_fallback(
+            pdf_bytes=reference_pdf_bytes,
+            filename=clean_ref_name,
+            settings=settings,
+            llm_provider=llm_provider,
+        )
+        extracted_text = "\n\n".join(ch.content_text for ch in chunks).strip()
+    else:
+        used_vision = False
+        extracted_text = raw_reference_text.strip()
+
+    if len(extracted_text) > settings.max_reference_paper_chars:
+        extracted_text = extracted_text[: settings.max_reference_paper_chars].rstrip()
+    raw_reference_text = extracted_text
+
+    if llm_provider is None:
+        fallback = f"Student focus preference: {clean_hint}" if clean_hint else None
+        return clean_ref_name, fallback
+
+    try:
+        style_payload = await llm_provider.generate_structured(
+            prompt_name=ANALYZE_REFERENCE_PAPER_PROMPT_NAME,
+            context={
+                "reference_filename": clean_ref_name,
+                "focus_hint": clean_hint or "None provided.",
+                "reference_text": raw_reference_text,
+            },
+            response_model=ReferencePaperStylePayload,
+            temperature=settings.gemini_extraction_temperature,
+        )
+    except LLMError as exc:
+        logger.warning(
+            "Reference paper style analysis failed for %s (%s); continuing without distilled PYQ summary.",
+            clean_ref_name,
+            exc,
+        )
+        fallback = f"Student focus preference: {clean_hint}" if clean_hint else None
+        return clean_ref_name, fallback
+
+    sections: list[str] = [style_payload.distilled_summary.strip()]
+    if style_payload.phrasing_patterns:
+        verbs = ", ".join(v.strip() for v in style_payload.phrasing_patterns if v.strip())
+        if verbs and verbs.casefold() not in sections[0].casefold():
+            sections.append(f"Phrasing verbs: {verbs}")
+    if style_payload.mark_distribution.strip() and (
+        style_payload.mark_distribution.strip().casefold() not in sections[0].casefold()
+    ):
+        sections.append(f"Mark pattern: {style_payload.mark_distribution.strip()}")
+    if style_payload.question_balance.strip() and (
+        style_payload.question_balance.strip().casefold() not in sections[0].casefold()
+    ):
+        sections.append(f"Question balance: {style_payload.question_balance.strip()}")
+    if style_payload.difficulty_level.strip() and (
+        style_payload.difficulty_level.strip().casefold() not in sections[0].casefold()
+    ):
+        sections.append(f"Difficulty: {style_payload.difficulty_level.strip()}")
+    if style_payload.emphasized_topics:
+        topics = ", ".join(t.strip() for t in style_payload.emphasized_topics if t.strip())
+        if topics and topics.casefold() not in sections[0].casefold():
+            sections.append(f"Emphasized topics: {topics}")
+    if clean_hint and clean_hint.casefold() not in "\n".join(sections).casefold():
+        sections.append(f"Student focus preference: {clean_hint}")
+
+    compact_summary = "\n".join(s for s in sections if s).strip()
+    if len(compact_summary) > settings.max_reference_summary_chars:
+        compact_summary = compact_summary[: settings.max_reference_summary_chars].rstrip()
+
+    logger.info(
+        "Analyzed reference paper filename=%s used_vision=%s raw_chars=%d summary_chars=%d",
+        clean_ref_name,
+        used_vision,
+        len(raw_reference_text),
+        len(compact_summary),
+    )
+    return clean_ref_name, compact_summary or None
+
+
+def classify_source_mode(
+    chunks: list[ExtractedChunk] | list[SourceChunk],
+    settings: Settings,
+    page_count: int | None = None,
+) -> WorkspaceSourceMode:
+    """Classify extracted PDF content as 'syllabus' (compact outline/list) or 'notes' (prose)."""
+    if not chunks:
+        return "notes"
+
+    full_text = "\n".join(chunk.content_text for chunk in chunks).strip()
+    lines = [line.strip() for line in full_text.splitlines() if line.strip()]
+    if not lines:
+        return "notes"
+
+    total_words = len(_USABLE_WORD_PATTERN.findall(full_text))
+    if total_words == 0 or total_words > settings.syllabus_max_words:
+        return "notes"
+
+    heading_count = sum(
+        1
+        for line in lines
+        if _is_structural_heading_line(line) or _SYLLABUS_LINE_HEADING_PATTERN.match(line)
+    )
+    list_like_count = sum(
+        1
+        for line in lines
+        if _LIST_LINE_PATTERN.match(line) or (line.count(",") + line.count(";")) >= 2
+    )
+    prose_line_count = sum(
+        1
+        for line in lines
+        if len(_USABLE_WORD_PATTERN.findall(line)) >= 10
+        and (line.endswith(".") or line.count(". ") >= 1)
+    )
+
+    effective_pages = max(
+        1,
+        page_count if page_count is not None else len({chunk.page_range for chunk in chunks}),
+    )
+    avg_words_per_page = total_words / effective_pages
+    avg_words_per_line = total_words / len(lines)
+    list_ratio = list_like_count / len(lines)
+    prose_ratio = prose_line_count / len(lines)
+
+    if (
+        heading_count >= settings.syllabus_min_headings
+        and list_ratio >= settings.syllabus_min_list_line_ratio
+        and avg_words_per_line <= settings.syllabus_max_avg_words_per_line
+        and avg_words_per_page < settings.syllabus_min_words_per_page_for_notes
+    ):
+        return "syllabus"
+
+    if (
+        len(lines) >= settings.syllabus_min_outline_lines
+        and list_ratio >= settings.syllabus_min_list_line_ratio
+        and avg_words_per_line <= settings.syllabus_max_avg_words_per_line
+        and prose_ratio <= settings.syllabus_max_prose_line_ratio
+    ):
+        return "syllabus"
+
+    if (
+        heading_count >= settings.syllabus_min_headings + 1
+        and len(lines) >= settings.syllabus_min_outline_lines
+        and prose_line_count == 0
+        and avg_words_per_line <= settings.syllabus_max_avg_words_per_line
+        and avg_words_per_page < settings.syllabus_min_words_per_page_for_notes
+    ):
+        return "syllabus"
+
+    return "notes"
+
+
+_SUBHEADING_COLON_PATTERN = re.compile(r"^[A-Z][A-Za-z0-9 &/,()'+\-]{2,78}:$")
+_MAX_MODULE_HINT_COMPACT_CHARS = 60
+_CONDENSED_MARKER = "\n[... condensed for graph extraction ...]"
+_MIN_CHUNK_BODY_BUDGET = 60
+
+
+def _is_structural_heading_line(line: str) -> bool:
+    """Return True if a line looks like a syllabus module, section, or topic heading."""
+    stripped = line.strip()
+    if not (3 <= len(stripped) <= 120):
+        return False
+    if _HEADING_PATTERN.match(stripped):
+        return True
+    if _SUBHEADING_COLON_PATTERN.match(stripped):
+        return True
+    alpha_chars = [ch for ch in stripped if ch.isalpha()]
+    if len(alpha_chars) >= 4 and len(stripped) <= 80:
+        upper_ratio = sum(1 for ch in alpha_chars if ch.isupper()) / len(alpha_chars)
+        if upper_ratio >= 0.85:
+            return True
+    return False
+
+
+def _compress_chunk_text_for_extraction(text: str, budget: int) -> str:
+    """Condense a single chunk's text to <= budget chars while preserving headings and boundaries."""
+    normalized = text.strip()
+    if budget <= 0 or not normalized:
+        return ""
+    if len(normalized) <= budget:
+        return normalized
+
+    lines = [line.strip() for line in normalized.splitlines() if line.strip()]
+    if not lines:
+        return ""
+
+    marker = _CONDENSED_MARKER if budget >= len(_CONDENSED_MARKER) + 24 else "\n[...]"
+    usable_budget = max(1, budget - len(marker))
+
+    if len(lines) == 1:
+        single = lines[0]
+        if usable_budget <= 4:
+            return single[:budget]
+        head_len = max(1, int(usable_budget * 0.72))
+        tail_len = max(0, usable_budget - head_len - 5)
+        if tail_len >= 12 and len(single) > head_len + tail_len + 5:
+            snippet = f"{single[:head_len].rstrip()} ... {single[-tail_len:].lstrip()}"
+        else:
+            snippet = single[:usable_budget].rstrip()
+        return f"{snippet}{marker}"[:budget]
+
+    # Collect heading indices first so section/topic boundaries across the whole chunk survive.
+    heading_budget = int(usable_budget * 0.5)
+    selected_indices: set[int] = set()
+    used_chars = 0
+
+    for idx, line in enumerate(lines):
+        if _is_structural_heading_line(line):
+            line_cost = len(line) + (1 if selected_indices else 0)
+            if used_chars + line_cost <= heading_budget:
+                selected_indices.add(idx)
+                used_chars += line_cost
+
+    # Always keep the leading topic lines when budget allows.
+    for idx, line in enumerate(lines):
+        if idx in selected_indices:
+            continue
+        remaining = usable_budget - used_chars
+        if remaining <= 0:
+            break
+        sep = 1 if selected_indices else 0
+        if len(line) + sep <= remaining:
+            selected_indices.add(idx)
+            used_chars += len(line) + sep
+        else:
+            if not selected_indices and remaining > 8:
+                return f"{line[:remaining].rstrip()}{marker}"[:budget]
+            break
+
+    # Preserve the final boundary line if enough space remains for mid-page topic transitions.
+    last_idx = len(lines) - 1
+    if last_idx not in selected_indices:
+        sep = 1 if selected_indices else 0
+        remaining = usable_budget - used_chars
+        if len(lines[last_idx]) + sep <= remaining:
+            selected_indices.add(last_idx)
+            used_chars += len(lines[last_idx]) + sep
+
+    ordered_lines: list[str] = []
+    prev_idx: int | None = None
+    for idx in sorted(selected_indices):
+        if prev_idx is not None and idx > prev_idx + 1:
+            ordered_lines.append("...")
+        ordered_lines.append(lines[idx])
+        prev_idx = idx
+
+    assembled = "\n".join(ordered_lines)
+    if len(assembled) > usable_budget:
+        assembled = assembled[:usable_budget].rstrip()
+    return f"{assembled}{marker}"[:budget]
+
+
+def _format_chunk_header(chunk: SourceChunk | ExtractedChunk, compact: bool = False) -> str:
+    hint_raw = (chunk.module_hint or "").strip()
+    if compact and len(hint_raw) > _MAX_MODULE_HINT_COMPACT_CHARS:
+        hint_raw = hint_raw[:_MAX_MODULE_HINT_COMPACT_CHARS].rstrip() + "..."
+    hint = f" | {hint_raw}" if hint_raw else ""
+    return f"[Chunk {chunk.chunk_index} | {chunk.page_range}{hint}]"
+
+
+def _select_stride_indices(total: int, target_count: int) -> list[int]:
+    """Select evenly spaced indices always including first and last chunk."""
+    if target_count >= total:
+        return list(range(total))
+    if target_count <= 1:
+        return [0]
+    chosen: list[int] = []
+    for slot in range(target_count):
+        idx = round(slot * (total - 1) / (target_count - 1))
+        if not chosen or chosen[-1] != idx:
+            chosen.append(idx)
+    if chosen[-1] != total - 1:
+        chosen[-1] = total - 1
+    return chosen
+
+
+def format_chunks_for_extraction(
+    chunks: list[SourceChunk] | list[ExtractedChunk],
+    max_chars: int | None = None,
+) -> str:
+    """Render indexed chunks for extract_graph, safely compressing if over max_chars.
+
+    Full PDF text remains persisted verbatim in PostgreSQL source_chunks for study notes
+    and question generation.
+    """
+    if not chunks:
+        return ""
+
+    full_blocks = [f"{_format_chunk_header(chunk)}\n{chunk.content_text}" for chunk in chunks]
+    full_text = "\n\n".join(full_blocks)
+    if max_chars is None or len(full_text) <= max_chars:
+        return full_text
+
+    # Keep every chunk header when possible; compact headers or stride-sample only for huge docs.
+    selected_chunks: list[SourceChunk | ExtractedChunk] = list(chunks)
+    headers = [_format_chunk_header(chunk, compact=False) for chunk in selected_chunks]
+    overhead = sum(len(h) + 1 for h in headers) + max(0, len(headers) - 1) * 2
+    if overhead + len(selected_chunks) * _MIN_CHUNK_BODY_BUDGET > max_chars:
+        headers = [_format_chunk_header(chunk, compact=True) for chunk in selected_chunks]
+        overhead = sum(len(h) + 1 for h in headers) + max(0, len(headers) - 1) * 2
+
+    omitted_notice = ""
+    if overhead + len(selected_chunks) * _MIN_CHUNK_BODY_BUDGET > max_chars:
+        avg_header = max(24, overhead // max(1, len(selected_chunks)))
+        per_slot_est = avg_header + _MIN_CHUNK_BODY_BUDGET + 2
+        reserved_notice = 140
+        target_count = max(2, (max_chars - reserved_notice) // per_slot_est)
+        sampled_indices = _select_stride_indices(len(chunks), target_count)
+        selected_chunks = [chunks[i] for i in sampled_indices]
+        headers = [_format_chunk_header(chunk, compact=True) for chunk in selected_chunks]
+        overhead = sum(len(h) + 1 for h in headers) + max(0, len(headers) - 1) * 2
+        omitted_count = len(chunks) - len(selected_chunks)
+        if omitted_count > 0:
+            omitted_notice = (
+                f"\n\n[Note: Sampled {len(selected_chunks)} of {len(chunks)} source chunks "
+                f"({omitted_count} intermediate chunks omitted to stay within extraction cap).]"
+            )
+
+    available_body_budget = max(0, max_chars - overhead - len(omitted_notice))
+    # Allocate budget proportionally: shorter chunks keep full text, oversized chunks donate surplus.
+    chunk_lengths = [len(chunk.content_text.strip()) for chunk in selected_chunks]
+    allocations = [0] * len(selected_chunks)
+    remaining_indices = list(range(len(selected_chunks)))
+    remaining_budget = available_body_budget
+
+    while remaining_indices and remaining_budget > 0:
+        fair_share = max(1, remaining_budget // len(remaining_indices))
+        satisfied: list[int] = []
+        for idx in remaining_indices:
+            if chunk_lengths[idx] <= fair_share:
+                allocations[idx] = chunk_lengths[idx]
+                remaining_budget -= chunk_lengths[idx]
+                satisfied.append(idx)
+        if not satisfied:
+            base_share = remaining_budget // len(remaining_indices)
+            extra = remaining_budget % len(remaining_indices)
+            for pos, idx in enumerate(remaining_indices):
+                allocations[idx] = base_share + (1 if pos < extra else 0)
+            remaining_budget = 0
+            break
+        satisfied_set = set(satisfied)
+        remaining_indices = [idx for idx in remaining_indices if idx not in satisfied_set]
+
+    blocks: list[str] = []
+    for header, chunk, body_budget in zip(headers, selected_chunks, allocations, strict=True):
+        body = _compress_chunk_text_for_extraction(chunk.content_text, body_budget)
+        blocks.append(f"{header}\n{body}" if body else header)
+
+    result = "\n\n".join(blocks) + omitted_notice
+    if len(result) > max_chars:
+        result = result[:max_chars].rstrip()
+
+    logger.info(
+        "Compressed syllabus text for extract_graph chunks=%d sampled=%d original_chars=%d sent_chars=%d max_chars=%d",
+        len(chunks),
+        len(selected_chunks),
+        len(full_text),
+        len(result),
+        max_chars,
+    )
+    return result
+
+
+async def _extract_graph_with_timeout_retry(
+    llm_provider: LLMProvider,
+    settings: Settings,
+    syllabus_text: str,
+    title_hint: str,
+    source_mode: str = "notes",
+    workspace_id: UUID | None = None,
+    on_retry: Callable[[int, float], Awaitable[None]] | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> SyllabusGraphPayload:
+    """Invoke extract_graph (or syllabus variant) with bounded retry strictly on LLMTimeoutError."""
+    max_retries = settings.graph_extract_timeout_retries
+    base_backoff = settings.graph_extract_retry_backoff_seconds
+    prompt_name = (
+        EXTRACT_GRAPH_SYLLABUS_PROMPT_NAME
+        if source_mode == "syllabus"
+        else EXTRACT_GRAPH_PROMPT_NAME
+    )
+
+    for attempt in range(max_retries + 1):
+        try:
+            return await llm_provider.generate_structured(
+                prompt_name=prompt_name,
+                context={"syllabus_text": syllabus_text, "title_hint": title_hint},
+                response_model=SyllabusGraphPayload,
+                temperature=settings.gemini_extraction_temperature,
+            )
+        except LLMTimeoutError as exc:
+            if attempt >= max_retries:
+                raise
+            delay = base_backoff * (2**attempt)
+            logger.warning(
+                "%s timed out workspace=%s attempt=%d/%d chars=%d; retrying in %.2fs: %s",
+                prompt_name,
+                workspace_id,
+                attempt + 1,
+                max_retries + 1,
+                len(syllabus_text),
+                delay,
+                exc,
+            )
+            if on_retry is not None:
+                await on_retry(attempt + 1, delay)
+            await sleep_fn(delay)
+
+    raise AssertionError("Unreachable: loop always returns or raises.")
 
 
 def _select_chunks_for_node(
@@ -568,6 +1166,8 @@ async def _clone_canonical_workspace(
     title_override: str | None,
     bkt_settings: WorkspaceBKTSettings,
     enabled_formats: list[str],
+    reference_filename: str | None = None,
+    reference_style_summary: str | None = None,
 ) -> WorkspaceIngestResponse:
     """Clone a completed canonical public workspace into an owned workspace (0 LLM calls)."""
     resolved_title = (
@@ -581,6 +1181,9 @@ async def _clone_canonical_workspace(
         ingest_status="completed",
         ingest_progress=100,
         ingest_stage="Reused canonical roadmap",
+        source_mode=source.source_mode or "notes",
+        reference_filename=reference_filename,
+        reference_style_summary=reference_style_summary,
         enabled_question_types=list(source.enabled_question_types or enabled_formats),
         is_public=False,
         settings=bkt_settings.model_dump(),
@@ -689,6 +1292,9 @@ async def _clone_canonical_workspace(
         ingest_status=new_ws.ingest_status,
         ingest_progress=new_ws.ingest_progress,
         ingest_stage=new_ws.ingest_stage,
+        source_mode=new_ws.source_mode or "notes",  # type: ignore[arg-type]
+        reference_filename=new_ws.reference_filename,
+        reference_style_summary=new_ws.reference_style_summary,
         enabled_question_types=list(new_ws.enabled_question_types or []),
         node_count=len(old_node_to_new),
         edge_count=len(source.prerequisite_edges),
@@ -708,16 +1314,17 @@ async def prepare_async_ingest(
     bkt_overrides: WorkspaceBKTSettingsOverride | None = None,
     enabled_question_types: list[str] | None = None,
     owner_id: UUID | None = None,
+    llm_provider: LLMProvider | None = None,
+    reference_pdf_bytes: bytes | None = None,
+    reference_filename: str | None = None,
+    question_focus_hint: str | None = None,
 ) -> tuple[WorkspaceIngestResponse, bool]:
     """Check SHA-256 dedup or create a processing workspace with source_chunks.
 
     Returns (response, needs_background_worker).
     """
-    extracted_chunks = extract_source_chunks_from_pdf(
-        pdf_bytes,
-        max_bytes=settings.max_pdf_upload_bytes,
-        max_chunk_chars=settings.source_chunk_max_chars,
-    )
+    # Validate PDF structure & size before dedup or any LLM fallback
+    _open_and_extract_pdf_pages(pdf_bytes, max_bytes=settings.max_pdf_upload_bytes)
     content_hash = compute_content_hash(pdf_bytes)
     bkt_settings = (
         bkt_overrides.resolve(settings)
@@ -726,6 +1333,34 @@ async def prepare_async_ingest(
     )
     formats = _normalize_enabled_formats(enabled_question_types, settings)
 
+    # Only extract/analyze optional reference PYQ or focus hint when provided.
+    ref_filename_resolved: str | None = None
+    ref_summary_resolved: str | None = None
+    ref_extracted_text: str | None = None
+    has_reference_input = bool(reference_pdf_bytes) or bool(
+        question_focus_hint and question_focus_hint.strip()
+    )
+    if has_reference_input:
+        if reference_pdf_bytes:
+            ref_name_for_extract = (
+                (reference_filename or "reference_paper.pdf").strip() or "reference_paper.pdf"
+            )[:255]
+            ref_chunks, _ref_pages, _ref_vision = await extract_source_chunks_with_fallback(
+                pdf_bytes=reference_pdf_bytes,
+                filename=ref_name_for_extract,
+                settings=settings,
+                llm_provider=llm_provider,
+            )
+            ref_extracted_text = "\n\n".join(ch.content_text for ch in ref_chunks).strip()
+        ref_filename_resolved, ref_summary_resolved = await analyze_reference_paper_style(
+            settings=settings,
+            llm_provider=llm_provider,
+            reference_pdf_bytes=reference_pdf_bytes,
+            reference_filename=reference_filename,
+            question_focus_hint=question_focus_hint,
+            raw_reference_text=ref_extracted_text,
+        )
+
     existing_ws, is_same_owner = await _find_completed_workspace_by_hash(
         session=session,
         content_hash=content_hash,
@@ -733,6 +1368,27 @@ async def prepare_async_ingest(
     )
     if existing_ws is not None:
         if is_same_owner:
+            if has_reference_input:
+                if ref_filename_resolved is not None:
+                    existing_ws.reference_filename = ref_filename_resolved
+                if ref_summary_resolved is not None:
+                    existing_ws.reference_style_summary = ref_summary_resolved
+                existing_ws.updated_at = utc_now()
+                await session.commit()
+                await session.refresh(existing_ws)
+                if reference_pdf_bytes and ref_filename_resolved:
+                    from app.services.reference_paper import extract_and_store_reference_questions
+
+                    await extract_and_store_reference_questions(
+                        session=session,
+                        settings=settings,
+                        llm_provider=llm_provider,
+                        workspace_id=existing_ws.id,
+                        reference_pdf_bytes=reference_pdf_bytes,
+                        reference_filename=ref_filename_resolved,
+                        raw_reference_text=ref_extracted_text,
+                        replace_existing=True,
+                    )
             return (
                 WorkspaceIngestResponse(
                     workspace_id=existing_ws.id,
@@ -744,6 +1400,9 @@ async def prepare_async_ingest(
                     ingest_status=existing_ws.ingest_status,
                     ingest_progress=existing_ws.ingest_progress,
                     ingest_stage=existing_ws.ingest_stage or "Reused existing workspace",
+                    source_mode=existing_ws.source_mode or "notes",  # type: ignore[arg-type]
+                    reference_filename=existing_ws.reference_filename,
+                    reference_style_summary=existing_ws.reference_style_summary,
                     enabled_question_types=list(existing_ws.enabled_question_types or formats),
                     node_count=len(existing_ws.concept_nodes),
                     edge_count=len(existing_ws.prerequisite_edges),
@@ -762,8 +1421,30 @@ async def prepare_async_ingest(
             title_override=title_override,
             bkt_settings=bkt_settings,
             enabled_formats=formats,
+            reference_filename=ref_filename_resolved,
+            reference_style_summary=ref_summary_resolved,
         )
         return cloned_resp, False
+
+    extracted_chunks, page_count, used_vision = await extract_source_chunks_with_fallback(
+        pdf_bytes=pdf_bytes,
+        filename=filename,
+        settings=settings,
+        llm_provider=llm_provider,
+    )
+    source_mode = classify_source_mode(
+        extracted_chunks,
+        settings=settings,
+        page_count=page_count,
+    )
+    logger.info(
+        "Prepared ingest filename=%s pages=%d chunks=%d used_vision=%s source_mode=%s",
+        filename,
+        page_count,
+        len(extracted_chunks),
+        used_vision,
+        source_mode,
+    )
 
     resolved_title = (
         title_override.strip()
@@ -780,6 +1461,9 @@ async def prepare_async_ingest(
         ingest_progress=10,
         ingest_stage="Extracting concept graph",
         ingest_error=None,
+        source_mode=source_mode,
+        reference_filename=ref_filename_resolved,
+        reference_style_summary=ref_summary_resolved,
         enabled_question_types=formats,
         settings=bkt_settings.model_dump(),
     )
@@ -811,6 +1495,19 @@ async def prepare_async_ingest(
     await session.commit()
     await session.refresh(workspace)
 
+    if reference_pdf_bytes and ref_filename_resolved:
+        from app.services.reference_paper import extract_and_store_reference_questions
+
+        await extract_and_store_reference_questions(
+            session=session,
+            settings=settings,
+            llm_provider=llm_provider,
+            workspace_id=workspace.id,
+            reference_pdf_bytes=reference_pdf_bytes,
+            reference_filename=ref_filename_resolved,
+            raw_reference_text=ref_extracted_text,
+        )
+
     return (
         WorkspaceIngestResponse(
             workspace_id=workspace.id,
@@ -822,6 +1519,9 @@ async def prepare_async_ingest(
             ingest_status="processing",
             ingest_progress=10,
             ingest_stage="Extracting concept graph",
+            source_mode=source_mode,
+            reference_filename=workspace.reference_filename,
+            reference_style_summary=workspace.reference_style_summary,
             enabled_question_types=formats,
             node_count=0,
             edge_count=0,
@@ -868,18 +1568,29 @@ async def run_async_ingest_pipeline(
                 if title_override and title_override.strip()
                 else workspace.title
             )
-            syllabus_text = format_chunks_for_extraction(chunks)
+            syllabus_text = format_chunks_for_extraction(
+                chunks,
+                max_chars=settings.max_graph_extract_chars,
+            )
 
             workspace.ingest_status = "processing"
             workspace.ingest_progress = 15
             workspace.ingest_stage = "Extracting concept graph"
             await session.commit()
 
-            raw_payload = await llm_provider.generate_structured(
-                prompt_name=EXTRACT_GRAPH_PROMPT_NAME,
-                context={"syllabus_text": syllabus_text, "title_hint": title_hint},
-                response_model=SyllabusGraphPayload,
-                temperature=settings.gemini_extraction_temperature,
+            async def _mark_retrying(_retry_num: int, _delay: float) -> None:
+                workspace.ingest_stage = "Retrying concept graph extraction"
+                workspace.updated_at = utc_now()
+                await session.commit()
+
+            raw_payload = await _extract_graph_with_timeout_retry(
+                llm_provider=llm_provider,
+                settings=settings,
+                syllabus_text=syllabus_text,
+                title_hint=title_hint,
+                source_mode=workspace.source_mode or "notes",
+                workspace_id=workspace.id,
+                on_retry=_mark_retrying,
             )
 
             dag_payload, _dropped_edges = enforce_dag(raw_payload)
@@ -974,22 +1685,42 @@ async def ingest_syllabus(
     bkt_overrides: WorkspaceBKTSettingsOverride | None = None,
     owner_id: UUID | None = None,
     enabled_question_types: list[str] | None = None,
+    reference_pdf_bytes: bytes | None = None,
+    reference_filename: str | None = None,
+    question_focus_hint: str | None = None,
 ) -> WorkspaceIngestResponse:
     """Synchronous syllabus ingest helper (extract chunks, DAG with temp=0.0, persist)."""
-    extracted_chunks = extract_source_chunks_from_pdf(
-        pdf_bytes,
-        max_bytes=settings.max_pdf_upload_bytes,
-        max_chunk_chars=settings.source_chunk_max_chars,
+    extracted_chunks, page_count, _used_vision = await extract_source_chunks_with_fallback(
+        pdf_bytes=pdf_bytes,
+        filename=filename,
+        settings=settings,
+        llm_provider=llm_provider,
+    )
+    ref_filename_resolved, ref_summary_resolved = await analyze_reference_paper_style(
+        settings=settings,
+        llm_provider=llm_provider,
+        reference_pdf_bytes=reference_pdf_bytes,
+        reference_filename=reference_filename,
+        question_focus_hint=question_focus_hint,
+    )
+    source_mode = classify_source_mode(
+        extracted_chunks,
+        settings=settings,
+        page_count=page_count,
     )
     content_hash = compute_content_hash(pdf_bytes)
     title_hint = title_override.strip() if title_override and title_override.strip() else filename
-    syllabus_text = format_chunks_for_extraction(extracted_chunks)
+    syllabus_text = format_chunks_for_extraction(
+        extracted_chunks,
+        max_chars=settings.max_graph_extract_chars,
+    )
 
-    raw_payload = await llm_provider.generate_structured(
-        prompt_name=EXTRACT_GRAPH_PROMPT_NAME,
-        context={"syllabus_text": syllabus_text, "title_hint": title_hint},
-        response_model=SyllabusGraphPayload,
-        temperature=settings.gemini_extraction_temperature,
+    raw_payload = await _extract_graph_with_timeout_retry(
+        llm_provider=llm_provider,
+        settings=settings,
+        syllabus_text=syllabus_text,
+        title_hint=title_hint,
+        source_mode=source_mode,
     )
 
     dag_payload, dropped_edges = enforce_dag(raw_payload)
@@ -1011,6 +1742,9 @@ async def ingest_syllabus(
         ingest_status="completed",
         ingest_progress=100,
         ingest_stage="Completed",
+        source_mode=source_mode,
+        reference_filename=ref_filename_resolved,
+        reference_style_summary=ref_summary_resolved,
         enabled_question_types=formats,
         settings=bkt_settings.model_dump(),
     )
@@ -1100,6 +1834,9 @@ async def ingest_syllabus(
         ingest_status=workspace.ingest_status,
         ingest_progress=workspace.ingest_progress,
         ingest_stage=workspace.ingest_stage,
+        source_mode=workspace.source_mode or "notes",  # type: ignore[arg-type]
+        reference_filename=workspace.reference_filename,
+        reference_style_summary=workspace.reference_style_summary,
         enabled_question_types=formats,
         node_count=len(dag_payload.nodes),
         edge_count=len(dag_payload.edges),
@@ -1188,6 +1925,9 @@ async def get_workspace_ingest_status(
         ingest_progress=workspace.ingest_progress,
         ingest_stage=workspace.ingest_stage,
         ingest_error=workspace.ingest_error,
+        source_mode=workspace.source_mode or "notes",  # type: ignore[arg-type]
+        reference_filename=workspace.reference_filename,
+        reference_style_summary=workspace.reference_style_summary,
         enabled_question_types=list(workspace.enabled_question_types or []),
         node_count=len(workspace.concept_nodes),
         edge_count=len(workspace.prerequisite_edges),
@@ -1221,6 +1961,7 @@ def _serialize_graph_response(
     topological_order = list(nx.topological_sort(dag))
     resolved_settings = resolve_workspace_bkt_settings(workspace)
 
+    is_syllabus_mode = (workspace.source_mode or "notes") == "syllabus"
     serialized_nodes = [
         ConceptNodeRead(
             id=node.id,
@@ -1230,9 +1971,14 @@ def _serialize_graph_response(
             notes_markdown=node.notes_markdown,
             pack_status=node.pack_status,
             pack_error=(node.metadata_json or {}).get("pack_error"),
-            source_page_ranges=[
-                c.page_range for c in sorted(node.source_chunks, key=lambda ch: ch.chunk_index)
-            ],
+            source_page_ranges=(
+                []
+                if is_syllabus_mode
+                else [
+                    c.page_range
+                    for c in sorted(node.source_chunks, key=lambda ch: ch.chunk_index)
+                ]
+            ),
             question_counts_by_type=q_counts_by_node.get(node.id, {}),
             metadata_json=dict(node.metadata_json or {}),
             created_at=node.created_at,
@@ -1248,6 +1994,9 @@ def _serialize_graph_response(
         ingest_status=workspace.ingest_status,
         ingest_progress=workspace.ingest_progress,
         ingest_stage=workspace.ingest_stage,
+        source_mode=workspace.source_mode or "notes",  # type: ignore[arg-type]
+        reference_filename=None if hide_filename else workspace.reference_filename,
+        reference_style_summary=None if hide_filename else workspace.reference_style_summary,
         enabled_question_types=list(workspace.enabled_question_types or []),
         settings=resolved_settings,
         nodes=serialized_nodes,
@@ -1323,6 +2072,9 @@ async def list_workspaces(
                 is_public=ws.is_public,
                 ingest_status=ws.ingest_status,
                 ingest_progress=ws.ingest_progress,
+                source_mode=ws.source_mode or "notes",  # type: ignore[arg-type]
+                reference_filename=ws.reference_filename,
+                reference_style_summary=ws.reference_style_summary,
                 enabled_question_types=list(ws.enabled_question_types or []),
                 node_count=len(ws.concept_nodes),
                 edge_count=len(ws.prerequisite_edges),
@@ -1368,6 +2120,7 @@ async def list_public_workspaces(
             PublicWorkspaceSummary(
                 workspace_id=ws.id,
                 title=ws.title,
+                source_mode=ws.source_mode or "notes",  # type: ignore[arg-type]
                 node_count=len(ws.concept_nodes),
                 edge_count=len(ws.prerequisite_edges),
                 cached_question_count=counts_by_ws.get(ws.id, 0),
@@ -1605,6 +2358,7 @@ async def delete_workspace(
             selectinload(Workspace.mastery_records),
             selectinload(Workspace.diagnostic_questions),
             selectinload(Workspace.source_chunks),
+            selectinload(Workspace.reference_paper_questions),
         )
     )
     workspace = (await session.execute(stmt)).scalar_one_or_none()

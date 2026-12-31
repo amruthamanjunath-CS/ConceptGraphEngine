@@ -74,6 +74,16 @@ class LLMProvider(ABC):
     ) -> T:
         """Execute a prompt and return a Pydantic-validated structured response."""
 
+    async def extract_text_from_pdf_bytes(
+        self,
+        pdf_bytes: bytes,
+        prompt_name: str,
+        context: dict[str, Any],
+        response_model: type[T],
+    ) -> T:
+        """Extract structured text from raw PDF bytes using multimodal document input."""
+        raise LLMError("Scanned/image-only PDF reading is not supported by this LLM provider.")
+
 
 class GeminiProvider(LLMProvider):
     """Gemini API provider using google-genai Interactions API with 429 exponential backoff."""
@@ -130,12 +140,13 @@ class GeminiProvider(LLMProvider):
             "schema": response_model.model_json_schema(),
         }
 
+        is_extraction_prompt = prompt_name in ("extract_graph", "extract_graph_syllabus")
         effective_temperature = (
             temperature
             if temperature is not None
             else (
                 self._settings.gemini_extraction_temperature
-                if prompt_name == "extract_graph"
+                if is_extraction_prompt
                 else None
             )
         )
@@ -144,7 +155,7 @@ class GeminiProvider(LLMProvider):
             if thinking_budget is not None
             else (
                 self._settings.gemini_diagnostic_thinking_budget
-                if prompt_name != "extract_graph"
+                if not is_extraction_prompt
                 else None
             )
         )
@@ -199,9 +210,10 @@ class GeminiProvider(LLMProvider):
                     except genai_interactions.APITimeoutError as exc:
                         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
                         logger.warning(
-                            "GeminiProvider Interactions timeout model=%s prompt=%s elapsed_ms=%.1f limit_s=%.1f",
+                            "GeminiProvider Interactions timeout model=%s prompt=%s prompt_chars=%d elapsed_ms=%.1f limit_s=%.1f",
                             self._model,
                             prompt_name,
+                            len(prompt_text),
                             elapsed_ms,
                             self._settings.llm_timeout_seconds,
                         )
@@ -277,9 +289,10 @@ class GeminiProvider(LLMProvider):
         except TimeoutError as exc:
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
             logger.warning(
-                "GeminiProvider timeout model=%s prompt=%s elapsed_ms=%.1f limit_s=%.1f",
+                "GeminiProvider timeout model=%s prompt=%s prompt_chars=%d elapsed_ms=%.1f limit_s=%.1f",
                 self._model,
                 prompt_name,
+                len(prompt_text),
                 elapsed_ms,
                 self._settings.llm_timeout_seconds,
             )
@@ -293,6 +306,121 @@ class GeminiProvider(LLMProvider):
 
         raise LLMRateLimitError(
             "Gemini API rate limit (429) persisted after retries."
+        ) from last_rate_limit_error
+
+    async def extract_text_from_pdf_bytes(
+        self,
+        pdf_bytes: bytes,
+        prompt_name: str,
+        context: dict[str, Any],
+        response_model: type[T],
+    ) -> T:
+        """Read a scanned/image-only PDF via Gemini Part.from_bytes multimodal input."""
+        t_start = time.perf_counter()
+        prompt_text = self.render_prompt(prompt_name, context)
+        pdf_part = genai_types.Part.from_bytes(
+            data=pdf_bytes,
+            mime_type="application/pdf",
+        )
+        gc_config = genai_types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=response_model,
+            temperature=self._settings.gemini_extraction_temperature,
+        )
+
+        last_rate_limit_error: Exception | None = None
+        try:
+            async with asyncio.timeout(self._settings.llm_timeout_seconds):
+                for attempt in range(self._settings.llm_max_retries + 1):
+                    t_attempt = time.perf_counter()
+                    try:
+                        response = await self._client.aio.models.generate_content(
+                            model=self._model,
+                            contents=[pdf_part, prompt_text],
+                            config=gc_config,
+                        )
+                        raw_text = getattr(response, "text", None)
+                    except genai_interactions.APITimeoutError as exc:
+                        raise LLMTimeoutError(
+                            f"Gemini PDF reading request timed out after {self._settings.llm_timeout_seconds:g}s."
+                        ) from exc
+                    except genai_interactions.APIConnectionError as exc:
+                        if attempt < self._settings.llm_max_retries:
+                            delay = self._compute_backoff_delay(attempt)
+                            logger.warning(
+                                "Gemini PDF vision connection error model=%s prompt=%s attempt=%d; retrying in %.2fs: %s",
+                                self._model,
+                                prompt_name,
+                                attempt + 1,
+                                delay,
+                                exc,
+                            )
+                            await self._sleep(delay)
+                            continue
+                        raise LLMError(
+                            "Gemini API connection failed while reading the PDF. Please check your network and try again."
+                        ) from exc
+                    except (genai_errors.APIError, genai_interactions.APIError) as exc:
+                        status_code = getattr(exc, "code", None)
+                        if status_code is None:
+                            status_code = getattr(exc, "status_code", None)
+                        if (
+                            status_code == self.HTTP_TOO_MANY_REQUESTS
+                            or isinstance(exc, genai_interactions.RateLimitError)
+                        ):
+                            last_rate_limit_error = exc
+                            if attempt < self._settings.llm_max_retries:
+                                delay = self._compute_backoff_delay(attempt)
+                                logger.warning(
+                                    "Gemini 429 rate limit on PDF vision model=%s prompt=%s attempt=%d; retrying in %.2fs",
+                                    self._model,
+                                    prompt_name,
+                                    attempt + 1,
+                                    delay,
+                                )
+                                await self._sleep(delay)
+                                continue
+                            raise LLMRateLimitError(
+                                "Gemini API rate limit (429) persisted while reading scanned PDF."
+                            ) from exc
+                        error_detail = getattr(exc, "message", None) or str(exc)
+                        raise LLMError(
+                            f"Gemini API error ({status_code}) while reading PDF: {error_detail}"
+                        ) from exc
+
+                    if not raw_text:
+                        raise LLMValidationError(
+                            "Gemini multimodal PDF reading returned empty text."
+                        )
+                    try:
+                        parsed = response_model.model_validate_json(raw_text)
+                        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                        attempt_ms = (time.perf_counter() - t_attempt) * 1000.0
+                        logger.info(
+                            "GeminiProvider PDF vision model=%s prompt=%s pdf_bytes=%d attempt=%d attempt_ms=%.1f total_ms=%.1f",
+                            self._model,
+                            prompt_name,
+                            len(pdf_bytes),
+                            attempt + 1,
+                            attempt_ms,
+                            elapsed_ms,
+                        )
+                        return parsed
+                    except ValidationError as exc:
+                        raise LLMValidationError(
+                            f"Gemini PDF vision output failed Pydantic validation for {response_model.__name__}: {exc}"
+                        ) from exc
+        except TimeoutError as exc:
+            if last_rate_limit_error is not None:
+                raise LLMRateLimitError(
+                    f"Gemini API rate limit (429) exceeded timeout of {self._settings.llm_timeout_seconds:g}s."
+                ) from last_rate_limit_error
+            raise LLMTimeoutError(
+                f"Gemini PDF reading request timed out after {self._settings.llm_timeout_seconds:g}s."
+            ) from exc
+
+        raise LLMRateLimitError(
+            "Gemini API rate limit (429) persisted while reading scanned PDF."
         ) from last_rate_limit_error
 
 
@@ -328,7 +456,7 @@ class OllamaProvider(LLMProvider):
             if temperature is not None
             else (
                 self._settings.gemini_extraction_temperature
-                if prompt_name == "extract_graph"
+                if prompt_name in ("extract_graph", "extract_graph_syllabus")
                 else None
             )
         )
@@ -373,6 +501,18 @@ class OllamaProvider(LLMProvider):
             raise LLMValidationError(
                 f"Ollama output failed Pydantic validation for {response_model.__name__}: {exc}"
             ) from exc
+
+    async def extract_text_from_pdf_bytes(
+        self,
+        pdf_bytes: bytes,
+        prompt_name: str,
+        context: dict[str, Any],
+        response_model: type[T],
+    ) -> T:
+        """Ollama fallback does not support native multimodal PDF document reading."""
+        raise LLMError(
+            "Scanned/image-only PDF reading requires Gemini multimodal input (LLM_PROVIDER=gemini)."
+        )
 
 
 def get_llm_provider(settings: Settings | None = None) -> LLMProvider:

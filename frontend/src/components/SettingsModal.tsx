@@ -1,11 +1,27 @@
 "use client";
 
-import { Globe, Loader2, SlidersHorizontal, Trash2, X } from "lucide-react";
-import { FormEvent, useEffect, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  CheckCircle2,
+  ChevronDown,
+  Globe,
+  Loader2,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import {
   updateWorkspaceSettings,
   type WorkspaceBKTSettings,
 } from "@/lib/api";
+import {
+  buttonTap,
+  modalBackdrop,
+  modalPanel,
+  SPRING_ACCORDION,
+} from "@/lib/motion";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -18,22 +34,105 @@ interface SettingsModalProps {
   onRequestDelete?: () => void;
 }
 
-interface BKTFormValues {
+interface PercentFormValues {
+  mastery_threshold: string;
   p_init: string;
   p_transit: string;
-  p_slip: string;
   p_guess: string;
-  mastery_threshold: string;
+  p_slip: string;
 }
 
-function toFormValues(settings: WorkspaceBKTSettings): BKTFormValues {
+type AdvancedKey = "p_init" | "p_transit" | "p_guess" | "p_slip";
+
+const MASTERY_GOAL_MIN = 50;
+const MASTERY_GOAL_MAX = 100;
+const ADVANCED_MIN = 1;
+const ADVANCED_MAX = 99;
+const SAVE_CLOSE_DELAY_MS = 850;
+
+// Mirrors centralized backend defaults (backend/app/core/config.py) as whole-number percentages.
+const DEFAULT_ADVANCED_SCORING_PCT: Record<AdvancedKey, number> = {
+  p_init: 25,
+  p_transit: 15,
+  p_guess: 20,
+  p_slip: 10,
+};
+
+const ADVANCED_FIELDS: ReadonlyArray<{
+  key: AdvancedKey;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: "p_init",
+    label: "Starting Confidence",
+    description: "Your starting score on a brand-new topic before answering anything.",
+  },
+  {
+    key: "p_transit",
+    label: "Learning Speed",
+    description: "How fast your score rises after you answer a question right.",
+  },
+  {
+    key: "p_guess",
+    label: "Lucky Guess Chance",
+    description: "Estimated chance of guessing correctly without knowing the topic.",
+  },
+  {
+    key: "p_slip",
+    label: "Careless Mistake Chance",
+    description: "Estimated chance of missing a question even when you know the topic.",
+  },
+];
+
+function clampInt(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) {
+    return min;
+  }
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function toPercentForm(settings: WorkspaceBKTSettings): PercentFormValues {
   return {
-    p_init: String(settings.p_init),
-    p_transit: String(settings.p_transit),
-    p_slip: String(settings.p_slip),
-    p_guess: String(settings.p_guess),
-    mastery_threshold: String(settings.mastery_threshold),
+    mastery_threshold: String(
+      clampInt(settings.mastery_threshold * 100, MASTERY_GOAL_MIN, MASTERY_GOAL_MAX)
+    ),
+    p_init: String(clampInt(settings.p_init * 100, ADVANCED_MIN, ADVANCED_MAX)),
+    p_transit: String(clampInt(settings.p_transit * 100, ADVANCED_MIN, ADVANCED_MAX)),
+    p_guess: String(clampInt(settings.p_guess * 100, ADVANCED_MIN, ADVANCED_MAX)),
+    p_slip: String(clampInt(settings.p_slip * 100, ADVANCED_MIN, ADVANCED_MAX)),
   };
+}
+
+function getSliderValue(raw: string, min: number, max: number): number {
+  const num = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(num)) {
+    return min;
+  }
+  return clampInt(num, min, max);
+}
+
+function normalizePercentInput(raw: string, max: number): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return "";
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) {
+    return null;
+  }
+  if (num > max) {
+    return String(max);
+  }
+  if (num < 0) {
+    return "0";
+  }
+  return String(Math.trunc(num));
+}
+
+function percentToDecimal(pct: number, min: number, max: number): number {
+  const clamped = clampInt(pct, min, max);
+  return Number((clamped / 100).toFixed(2));
 }
 
 export function SettingsModal({
@@ -46,278 +145,482 @@ export function SettingsModal({
   onSaved,
   onRequestDelete,
 }: SettingsModalProps) {
-  const [form, setForm] = useState<BKTFormValues>(() => toFormValues(settings));
+  const [form, setForm] = useState<PercentFormValues>(() => toPercentForm(settings));
   const [publicEnabled, setPublicEnabled] = useState<boolean>(isPublic);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (isOpen) {
-      setForm(toFormValues(settings));
+    if (isOpen && !wasOpenRef.current) {
+      setForm(toPercentForm(settings));
       setPublicEnabled(isPublic);
+      setAdvancedOpen(false);
       setError(null);
+      setNotice(null);
     }
+    wasOpenRef.current = isOpen;
   }, [isOpen, settings, isPublic]);
 
-  if (!isOpen) {
-    return null;
+  useEffect(() => {
+    if (!isOpen && closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, [isOpen]);
+
+  function handlePercentChange(key: keyof PercentFormValues, raw: string, max: number) {
+    setError(null);
+    setNotice(null);
+    const next = normalizePercentInput(raw, max);
+    if (next === null) {
+      return;
+    }
+    setForm((prev) => ({ ...prev, [key]: next }));
+  }
+
+  function handlePercentBlur(key: keyof PercentFormValues, min: number, max: number) {
+    setForm((prev) => {
+      const raw = prev[key].trim();
+      const clamped = raw === "" ? min : clampInt(Number(raw), min, max);
+      return { ...prev, [key]: String(clamped) };
+    });
+  }
+
+  function handleSliderChange(key: keyof PercentFormValues, value: string, min: number, max: number) {
+    setError(null);
+    setNotice(null);
+    const clamped = clampInt(Number(value), min, max);
+    setForm((prev) => ({ ...prev, [key]: String(clamped) }));
+  }
+
+  function handleResetAdvancedDefaults() {
+    setError(null);
+    setForm((prev) => ({
+      ...prev,
+      p_init: String(DEFAULT_ADVANCED_SCORING_PCT.p_init),
+      p_transit: String(DEFAULT_ADVANCED_SCORING_PCT.p_transit),
+      p_guess: String(DEFAULT_ADVANCED_SCORING_PCT.p_guess),
+      p_slip: String(DEFAULT_ADVANCED_SCORING_PCT.p_slip),
+    }));
+    setNotice("Defaults restored — click Save Settings to apply.");
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
+    setNotice(null);
 
-    const parsed: WorkspaceBKTSettings = {
-      p_init: Number(form.p_init),
-      p_transit: Number(form.p_transit),
-      p_slip: Number(form.p_slip),
-      p_guess: Number(form.p_guess),
-      mastery_threshold: Number(form.mastery_threshold),
+    const fieldChecks: ReadonlyArray<{
+      key: keyof PercentFormValues;
+      label: string;
+      min: number;
+      max: number;
+    }> = [
+      { key: "mastery_threshold", label: "Mastery Goal", min: MASTERY_GOAL_MIN, max: MASTERY_GOAL_MAX },
+      { key: "p_init", label: "Starting Confidence", min: ADVANCED_MIN, max: ADVANCED_MAX },
+      { key: "p_transit", label: "Learning Speed", min: ADVANCED_MIN, max: ADVANCED_MAX },
+      { key: "p_guess", label: "Lucky Guess Chance", min: ADVANCED_MIN, max: ADVANCED_MAX },
+      { key: "p_slip", label: "Careless Mistake Chance", min: ADVANCED_MIN, max: ADVANCED_MAX },
+    ];
+
+    const clampedPct = {} as Record<keyof PercentFormValues, number>;
+    for (const check of fieldChecks) {
+      const raw = form[check.key].trim();
+      const parsedNum = Number(raw);
+      if (raw === "" || !Number.isFinite(parsedNum)) {
+        setError(`${check.label} must be a whole number between ${check.min}% and ${check.max}%.`);
+        return;
+      }
+      clampedPct[check.key] = clampInt(parsedNum, check.min, check.max);
+    }
+
+    // Sync inputs to strictly clamped values immediately before sending.
+    setForm({
+      mastery_threshold: String(clampedPct.mastery_threshold),
+      p_init: String(clampedPct.p_init),
+      p_transit: String(clampedPct.p_transit),
+      p_guess: String(clampedPct.p_guess),
+      p_slip: String(clampedPct.p_slip),
+    });
+
+    const payload: WorkspaceBKTSettings = {
+      mastery_threshold: percentToDecimal(clampedPct.mastery_threshold, MASTERY_GOAL_MIN, MASTERY_GOAL_MAX),
+      p_init: percentToDecimal(clampedPct.p_init, ADVANCED_MIN, ADVANCED_MAX),
+      p_transit: percentToDecimal(clampedPct.p_transit, ADVANCED_MIN, ADVANCED_MAX),
+      p_guess: percentToDecimal(clampedPct.p_guess, ADVANCED_MIN, ADVANCED_MAX),
+      p_slip: percentToDecimal(clampedPct.p_slip, ADVANCED_MIN, ADVANCED_MAX),
     };
 
-    for (const [key, val] of Object.entries(parsed)) {
-      if (!Number.isFinite(val)) {
-        setError(`${key} must be a valid number.`);
+    // Final safety guard: never transmit NaN or values outside (0, 1].
+    for (const value of Object.values(payload)) {
+      if (!Number.isFinite(value) || value <= 0 || value > 1) {
+        setError("One or more settings are out of range. Please check your percentages.");
         return;
       }
     }
-
-    if (parsed.p_init < 0 || parsed.p_init > 1) {
-      setError("p_init must be between 0.0 and 1.0.");
-      return;
-    }
-    if (parsed.p_transit < 0 || parsed.p_transit > 1) {
-      setError("p_transit must be between 0.0 and 1.0.");
-      return;
-    }
-    if (parsed.p_slip < 0 || parsed.p_slip >= 1) {
-      setError("p_slip must be >= 0.0 and < 1.0.");
-      return;
-    }
-    if (parsed.p_guess < 0 || parsed.p_guess >= 1) {
-      setError("p_guess must be >= 0.0 and < 1.0.");
-      return;
-    }
-    if (parsed.mastery_threshold <= 0 || parsed.mastery_threshold > 1) {
-      setError("mastery_threshold must be > 0.0 and <= 1.0.");
+    if (payload.p_guess >= 1 || payload.p_slip >= 1) {
+      setError("Guess and mistake chances must stay between 1% and 99%.");
       return;
     }
 
     setSaving(true);
     try {
       const response = await updateWorkspaceSettings(workspaceId, {
-        ...parsed,
+        ...payload,
         is_public: publicEnabled,
       });
       await onSaved(response.settings, response.is_public);
-      onClose();
+      setNotice("Settings saved.");
+      closeTimerRef.current = window.setTimeout(() => {
+        onClose();
+      }, SAVE_CLOSE_DELAY_MS);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update workspace settings.");
+      setError(err instanceof Error ? err.message : "Failed to save settings.");
     } finally {
       setSaving(false);
     }
   }
 
-  const fields: Array<{
-    key: keyof BKTFormValues;
-    label: string;
-    description: string;
-    min: string;
-    max: string;
-  }> = [
-    {
-      key: "p_init",
-      label: "Initial Mastery (p_init)",
-      description: "Prior probability a learner already knows an unpracticed concept (0.0 – 1.0).",
-      min: "0",
-      max: "1",
-    },
-    {
-      key: "p_transit",
-      label: "Learning Rate (p_transit)",
-      description: "Probability of transitioning from unmastered to mastered per attempt (0.0 – 1.0).",
-      min: "0",
-      max: "1",
-    },
-    {
-      key: "p_slip",
-      label: "Slip Probability (p_slip)",
-      description: "Probability of answering incorrectly despite knowing the concept (0.0 – < 1.0).",
-      min: "0",
-      max: "0.99",
-    },
-    {
-      key: "p_guess",
-      label: "Guess Probability (p_guess)",
-      description: "Probability of guessing correctly without mastery (0.0 – < 1.0).",
-      min: "0",
-      max: "0.99",
-    },
-    {
-      key: "mastery_threshold",
-      label: "Mastery Threshold (mastery_threshold)",
-      description: "Target p_mastery required to mark a concept as Mastered (> 0.0 – 1.0).",
-      min: "0.01",
-      max: "1",
-    },
-  ];
+  const masteryGoalSlider = getSliderValue(
+    form.mastery_threshold,
+    MASTERY_GOAL_MIN,
+    MASTERY_GOAL_MAX
+  );
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="bkt-settings-title"
-    >
-      <div className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400">
-              <SlidersHorizontal className="h-4 w-4" />
-            </div>
-            <div>
-              <h2 id="bkt-settings-title" className="text-base font-semibold text-zinc-100">
-                Workspace BKT Settings
-              </h2>
-              <p className="truncate text-xs text-zinc-400">{workspaceTitle}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={saving}
-            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-            aria-label="Close settings modal"
+    <AnimatePresence>
+      {isOpen && (
+        <motion.div
+          key="settings-backdrop"
+          variants={modalBackdrop}
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+          style={{ backgroundColor: "var(--backdrop-overlay)" }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bkt-settings-title"
+        >
+          <motion.div
+            key="settings-panel"
+            variants={modalPanel}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-border-subtle bg-surface"
+            style={{ boxShadow: "var(--shadow-elevated)" }}
           >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <form onSubmit={handleSubmit} className="space-y-4 p-5">
-          {fields.map((field) => (
-            <div
-              key={field.key}
-              className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5"
-            >
-              <div className="flex items-center justify-between gap-4">
-                <label
-                  htmlFor={`setting-${field.key}`}
-                  className="text-sm font-medium text-zinc-100"
-                >
-                  {field.label}
-                </label>
-                <input
-                  id={`setting-${field.key}`}
-                  type="number"
-                  step="0.01"
-                  min={field.min}
-                  max={field.max}
-                  value={form[field.key]}
-                  disabled={saving}
-                  onChange={(e) =>
-                    setForm((prev) => ({ ...prev, [field.key]: e.target.value }))
-                  }
-                  className="w-24 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-right font-mono text-sm text-zinc-100 focus:border-sky-500 focus:outline-none"
-                />
-              </div>
-              <p className="mt-1 text-xs text-zinc-400">{field.description}</p>
-            </div>
-          ))}
-
-          {/* Public Guest Preview Toggle */}
-          <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-start gap-2.5">
-                <Globe className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
-                <div>
-                  <label
-                    htmlFor="setting-is-public"
-                    className="text-sm font-medium text-zinc-100"
-                  >
-                    Public Guest Preview
-                  </label>
-                  <p className="mt-0.5 text-xs text-zinc-400">
-                    Allow visitors on /explore to inspect this concept graph and try
-                    cached sample questions without signing up. Your personal mastery
-                    and Gemini quota are never exposed.
-                  </p>
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-border-subtle px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent-soft text-accent-text">
+                  <SlidersHorizontal className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2 id="bkt-settings-title" className="text-base font-semibold text-primary">
+                    Settings
+                  </h2>
+                  <p className="truncate text-xs text-muted">{workspaceTitle}</p>
                 </div>
               </div>
-              <button
-                id="setting-is-public"
-                type="button"
-                role="switch"
-                aria-checked={publicEnabled}
-                disabled={saving}
-                onClick={() => setPublicEnabled((prev) => !prev)}
-                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition focus:outline-none focus:ring-2 focus:ring-sky-500 disabled:cursor-not-allowed disabled:opacity-50 ${
-                  publicEnabled
-                    ? "border-sky-400 bg-sky-500"
-                    : "border-zinc-700 bg-zinc-800"
-                }`}
-              >
-                <span
-                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
-                    publicEnabled ? "translate-x-6" : "translate-x-1"
-                  }`}
-                />
-              </button>
-            </div>
-          </div>
-
-          {error && (
-            <p
-              role="alert"
-              className="rounded-xl border border-rose-800/70 bg-rose-950/50 px-3.5 py-2.5 text-sm text-rose-200"
-            >
-              {error}
-            </p>
-          )}
-
-          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
-            {onRequestDelete ? (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onRequestDelete();
-                }}
-                disabled={saving}
-                className="flex items-center gap-1.5 rounded-xl border border-rose-800/70 bg-rose-950/40 px-3.5 py-2 text-sm font-medium text-rose-200 transition hover:bg-rose-900/50 disabled:opacity-50"
-              >
-                <Trash2 className="h-4 w-4" />
-                Delete Workspace
-              </button>
-            ) : (
-              <div />
-            )}
-            <div className="flex gap-2.5">
               <button
                 type="button"
                 onClick={onClose}
                 disabled={saving}
-                className="rounded-xl border border-zinc-700 px-4 py-2 text-sm font-medium text-zinc-300 transition hover:bg-zinc-800"
+                className="rounded-lg p-1.5 text-muted transition hover:bg-hover hover:text-primary"
+                aria-label="Close settings modal"
               >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {saving ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Saving...
-                  </>
-                ) : (
-                  "Save Settings"
-                )}
+                <X className="h-4 w-4" />
               </button>
             </div>
-          </div>
-        </form>
-      </div>
-    </div>
+
+            <form onSubmit={handleSubmit} className="space-y-4 p-5">
+              {/* Primary Setting: Mastery Goal (50%–100%) */}
+              <div className="rounded-xl border border-border-subtle bg-subtle p-4">
+                <div className="flex items-center justify-between gap-4">
+                  <label
+                    htmlFor="setting-mastery_threshold"
+                    className="text-sm font-semibold text-primary"
+                  >
+                    Mastery Goal
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      id="setting-mastery_threshold"
+                      type="number"
+                      inputMode="numeric"
+                      step={1}
+                      min={MASTERY_GOAL_MIN}
+                      max={MASTERY_GOAL_MAX}
+                      value={form.mastery_threshold}
+                      disabled={saving}
+                      onChange={(e) =>
+                        handlePercentChange("mastery_threshold", e.target.value, MASTERY_GOAL_MAX)
+                      }
+                      onBlur={() =>
+                        handlePercentBlur("mastery_threshold", MASTERY_GOAL_MIN, MASTERY_GOAL_MAX)
+                      }
+                      className="w-16 rounded-lg border border-border-strong bg-surface px-2 py-1 text-right font-mono text-sm font-semibold tabular-nums text-primary focus:border-accent focus:outline-none"
+                    />
+                    <span className="text-xs font-medium text-muted">%</span>
+                  </div>
+                </div>
+
+                <input
+                  type="range"
+                  aria-label="Mastery Goal percentage"
+                  min={MASTERY_GOAL_MIN}
+                  max={MASTERY_GOAL_MAX}
+                  step={1}
+                  value={masteryGoalSlider}
+                  disabled={saving}
+                  onChange={(e) =>
+                    handleSliderChange(
+                      "mastery_threshold",
+                      e.target.value,
+                      MASTERY_GOAL_MIN,
+                      MASTERY_GOAL_MAX
+                    )
+                  }
+                  className="mt-3 h-1.5 w-full cursor-pointer appearance-none rounded-full bg-border-strong accent-indigo-600 disabled:cursor-not-allowed disabled:opacity-50 dark:accent-indigo-500"
+                />
+                <div className="mt-1 flex justify-between font-mono text-[10px] text-muted">
+                  <span>{MASTERY_GOAL_MIN}%</span>
+                  <span>{MASTERY_GOAL_MAX}%</span>
+                </div>
+                <p className="mt-2 text-xs text-muted">
+                  How high your mastery score needs to be before a topic turns green (Mastered).
+                </p>
+              </div>
+
+              {/* Public Guest Preview Toggle */}
+              <div className="rounded-xl border border-border-subtle bg-subtle p-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-2.5">
+                    <Globe className="mt-0.5 h-4 w-4 shrink-0 text-accent-text" />
+                    <div>
+                      <label
+                        htmlFor="setting-is-public"
+                        className="text-sm font-semibold text-primary"
+                      >
+                        Public Guest Preview
+                      </label>
+                      <p className="mt-0.5 text-xs text-muted">
+                        Let others view this topic map in read-only mode.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    id="setting-is-public"
+                    type="button"
+                    role="switch"
+                    aria-checked={publicEnabled}
+                    disabled={saving}
+                    onClick={() => {
+                      setNotice(null);
+                      setPublicEnabled((prev) => !prev);
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition focus:outline-none focus:ring-2 focus:ring-accent/50 disabled:cursor-not-allowed disabled:opacity-50 ${
+                      publicEnabled
+                        ? "border-accent bg-accent"
+                        : "border-border-strong bg-hover"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                        publicEnabled ? "translate-x-6" : "translate-x-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* Collapsed-by-default Accordion: Advanced Scoring Settings */}
+              <div className="overflow-hidden rounded-xl border border-border-subtle bg-subtle">
+                <button
+                  type="button"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold text-secondary transition hover:bg-hover/60 hover:text-primary"
+                >
+                  <span>Advanced Scoring Settings</span>
+                  <ChevronDown
+                    className={`h-4 w-4 text-muted transition-transform duration-200 ${
+                      advancedOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                <AnimatePresence initial={false}>
+                  {advancedOpen && (
+                    <motion.div
+                      key="advanced-scoring-panel"
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: "auto" }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={SPRING_ACCORDION}
+                      className="overflow-hidden border-t border-border-subtle"
+                    >
+                      <div className="space-y-3 p-4">
+                        {ADVANCED_FIELDS.map((field) => {
+                          const sliderVal = getSliderValue(
+                            form[field.key],
+                            ADVANCED_MIN,
+                            ADVANCED_MAX
+                          );
+                          return (
+                            <div
+                              key={field.key}
+                              className="rounded-lg border border-border-subtle bg-surface p-3"
+                            >
+                              <div className="flex items-center justify-between gap-3">
+                                <label
+                                  htmlFor={`setting-${field.key}`}
+                                  className="text-xs font-semibold text-primary"
+                                >
+                                  {field.label}
+                                </label>
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    id={`setting-${field.key}`}
+                                    type="number"
+                                    inputMode="numeric"
+                                    step={1}
+                                    min={ADVANCED_MIN}
+                                    max={ADVANCED_MAX}
+                                    value={form[field.key]}
+                                    disabled={saving}
+                                    onChange={(e) =>
+                                      handlePercentChange(field.key, e.target.value, ADVANCED_MAX)
+                                    }
+                                    onBlur={() =>
+                                      handlePercentBlur(field.key, ADVANCED_MIN, ADVANCED_MAX)
+                                    }
+                                    className="w-14 rounded-md border border-border-strong bg-subtle px-2 py-1 text-right font-mono text-xs font-semibold tabular-nums text-primary focus:border-accent focus:outline-none"
+                                  />
+                                  <span className="text-[11px] font-medium text-muted">%</span>
+                                </div>
+                              </div>
+
+                              <input
+                                type="range"
+                                aria-label={`${field.label} percentage`}
+                                min={ADVANCED_MIN}
+                                max={ADVANCED_MAX}
+                                step={1}
+                                value={sliderVal}
+                                disabled={saving}
+                                onChange={(e) =>
+                                  handleSliderChange(
+                                    field.key,
+                                    e.target.value,
+                                    ADVANCED_MIN,
+                                    ADVANCED_MAX
+                                  )
+                                }
+                                className="mt-2.5 h-1.5 w-full cursor-pointer appearance-none rounded-full bg-border-strong accent-indigo-600 disabled:cursor-not-allowed disabled:opacity-50 dark:accent-indigo-500"
+                              />
+                              <p className="mt-1.5 text-[11px] text-muted">{field.description}</p>
+                            </div>
+                          );
+                        })}
+
+                        <div className="flex justify-end pt-1">
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={handleResetAdvancedDefaults}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-2.5 py-1.5 text-[11px] font-medium text-secondary transition hover:border-border-strong hover:bg-hover hover:text-primary disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Reset to Defaults
+                          </button>
+                        </div>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+
+              {error && (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-rose-border bg-rose-soft px-3.5 py-2.5 text-xs font-medium text-rose-text"
+                >
+                  {error}
+                </p>
+              )}
+
+              {notice && !error && (
+                <p
+                  role="status"
+                  className="flex items-center gap-2 rounded-xl border border-mastered-border bg-mastered-soft px-3.5 py-2.5 text-xs font-medium text-mastered-text"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  {notice}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+                {onRequestDelete ? (
+                  <motion.button
+                    type="button"
+                    whileTap={buttonTap}
+                    onClick={() => {
+                      onClose();
+                      onRequestDelete();
+                    }}
+                    disabled={saving}
+                    className="flex items-center gap-1.5 rounded-xl border border-rose-border bg-rose-soft px-3.5 py-2 text-sm font-medium text-rose-text transition hover:opacity-90 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Delete Workspace
+                  </motion.button>
+                ) : (
+                  <div />
+                )}
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    disabled={saving}
+                    className="rounded-xl border border-border-subtle bg-surface px-4 py-2 text-sm font-medium text-secondary transition hover:bg-hover hover:text-primary"
+                  >
+                    Cancel
+                  </button>
+                  <motion.button
+                    type="submit"
+                    whileTap={buttonTap}
+                    disabled={saving}
+                    className="flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-fg transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {saving ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Saving...
+                      </>
+                    ) : (
+                      "Save Settings"
+                    )}
+                  </motion.button>
+                </div>
+              </div>
+            </form>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

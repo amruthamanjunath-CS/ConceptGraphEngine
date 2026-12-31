@@ -1,15 +1,14 @@
 "use client";
 
 import { ArrowRight, BookOpen, Lock, Play, RotateCcw, Sparkles, X } from "lucide-react";
+import { SimpleMarkdown } from "@/components/SimpleMarkdown";
 import type {
   ConceptNode,
   NodeMasteryRead,
   WorkspaceGraphResponse,
 } from "@/lib/api";
-import { SimpleMarkdown } from "@/components/SimpleMarkdown";
 import {
   extractModuleLabel,
-  getDifficultyTier,
   getMasteryStatus,
   getNodeTags,
 } from "@/lib/graphLayout";
@@ -50,7 +49,6 @@ export function NodeDetailDrawer({
     graph.settings.p_init
   );
   const moduleLabel = extractModuleLabel(node);
-  const difficultyTier = getDifficultyTier(node);
   const tags = getNodeTags(node);
 
   const prerequisites = graph.edges.filter((e) => e.target_node_id === node.id);
@@ -63,255 +61,274 @@ export function NodeDetailDrawer({
 
   const statusBadge =
     status === "mastered"
-      ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+      ? "border-mastered-border bg-mastered-soft text-mastered-text"
       : status === "in_progress"
-        ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
-        : "border-zinc-700 bg-zinc-800 text-zinc-300";
+        ? "border-amber-border bg-amber-soft text-amber-text"
+        : "border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300";
 
   const statusText =
     status === "mastered"
       ? "Mastered"
       : status === "in_progress"
         ? "In Progress"
-        : "Unmastered";
+        : "Not Started";
+
+  const barScale = Math.max(0.03, Math.min(1, pMastery));
 
   return (
     <aside
       aria-label="Concept details"
-      className="flex h-full w-full max-w-md flex-col border-l border-zinc-800 bg-zinc-900/95 backdrop-blur-xl"
+      className="relative z-30 flex h-full w-full max-w-md shrink-0 flex-col border-l border-slate-200 bg-white opacity-100 dark:border-slate-800 dark:bg-[#0F172A]"
+      style={{ boxShadow: "var(--shadow-elevated)" }}
     >
-      <div className="flex items-start justify-between gap-3 border-b border-zinc-800 px-5 py-4">
-        <div className="min-w-0">
+      {/* Solid opaque header shell — stays mounted across node switches with immediate visibility */}
+      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-200 bg-white px-5 py-4 dark:border-slate-800 dark:bg-[#0F172A]">
+        <div className="min-w-0 flex-1">
           <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-            <span className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-zinc-300">
+            <span className="rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
               {moduleLabel}
             </span>
-            {difficultyTier !== null && (
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
-                Tier {difficultyTier}
-              </span>
-            )}
             <span className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${statusBadge}`}>
               {statusText}
             </span>
             <span
               className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
                 packStatus === "ready"
-                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                  ? "border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
                   : packStatus === "building"
-                    ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
+                    ? "border-accent-border bg-accent-soft text-accent-text"
                     : packStatus === "failed"
-                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                      : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                      ? "border-rose-border bg-rose-soft text-rose-text"
+                      : "border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
               }`}
             >
               {packStatus === "ready"
                 ? `Ready · ${totalQuestions} Qs`
                 : packStatus === "building"
-                  ? "Building Pack…"
+                  ? "Creating notes…"
                   : packStatus === "failed"
-                    ? "Pack Failed"
+                    ? "Failed"
                     : "Queued"}
             </span>
+            {(graph.reference_filename || graph.reference_style_summary) && (
+              <span
+                title={graph.reference_style_summary ?? undefined}
+                className="max-w-[200px] truncate rounded border border-border-subtle bg-subtle px-2 py-0.5 text-[10px] font-medium text-muted"
+              >
+                Exam Style: {graph.reference_filename || "Custom Focus"}
+              </span>
+            )}
           </div>
-          <h2 className="truncate text-lg font-semibold text-zinc-100">{node.name}</h2>
-          <p className="truncate font-mono text-xs text-zinc-400">{node.concept_key}</p>
+          <h2 className="truncate text-lg font-semibold text-slate-900 dark:text-slate-100">
+            {node.name}
+          </h2>
         </div>
 
         <button
           type="button"
           onClick={onClose}
-          className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+          className="shrink-0 rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           aria-label="Close concept drawer"
         >
           <X className="h-4 w-4" />
         </button>
       </div>
 
-      <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5">
-        {/* Mastery Progress Card */}
-        <section className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
-          <div className="mb-2 flex items-baseline justify-between">
-            <span className="text-xs font-medium uppercase tracking-wider text-zinc-400">
-              Current Mastery (p_mastery)
-            </span>
-            <span className="font-mono text-xl font-semibold text-zinc-100">
-              {masteryPct}%
-            </span>
-          </div>
-
-          <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-zinc-800">
-            <div
-              className={`h-full rounded-full transition-all duration-300 ${
-                status === "mastered"
-                  ? "bg-emerald-400"
-                  : status === "in_progress"
-                    ? "bg-amber-400"
-                    : "bg-sky-400"
-              }`}
-              style={{ width: `${Math.max(3, Math.min(100, masteryPct))}%` }}
-            />
-            <div
-              className="absolute top-0 bottom-0 w-0.5 bg-white/80"
-              style={{ left: `${Math.min(99, thresholdPct)}%` }}
-              title={`Mastery threshold: ${thresholdPct}%`}
-            />
-          </div>
-
-          <div className="mt-2.5 flex items-center justify-between text-xs text-zinc-400">
-            <span>
-              Attempts:{" "}
-              <strong className="text-zinc-200">
-                {mastery?.correct_attempts ?? 0}/{mastery?.attempts ?? 0}
-              </strong>
-            </span>
-            <span>
-              Threshold: <strong className="text-zinc-200">{thresholdPct}%</strong>
-            </span>
-          </div>
-        </section>
-
-        {/* Summary */}
-        <section className="space-y-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Concept Summary
-          </h3>
-          <p className="text-sm leading-relaxed text-zinc-300">
-            {node.description && node.description.trim()
-              ? node.description
-              : "No description provided for this concept."}
-          </p>
-          {tags.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 pt-1">
-              {tags.map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11px] text-zinc-400"
-                >
-                  #{tag}
-                </span>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* Simplified Notes (single deduplicated block) */}
-        {node.notes_markdown && node.notes_markdown.trim() && (
-          <section className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-sky-300">
-                <BookOpen className="h-3.5 w-3.5" />
-                Study Notes
+      {/* Scrollable body — solid opaque surface, immediately visible content */}
+      <div className="flex-1 overflow-y-auto bg-white px-5 py-5 dark:bg-[#0F172A]">
+        <div className="space-y-6">
+          {/* Mastery Progress Card */}
+          <section className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-[#111827]">
+            <div className="mb-2 flex items-baseline justify-between">
+              <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Your Mastery
               </span>
-              {(node.source_page_ranges ?? []).length > 0 && (
-                <span className="font-mono text-[10px] text-zinc-500">
-                  {(node.source_page_ranges ?? []).join(", ")}
-                </span>
-              )}
+              <span className="font-mono text-xl font-semibold text-slate-900 dark:text-slate-100">
+                {masteryPct}%
+              </span>
             </div>
-            <SimpleMarkdown content={node.notes_markdown} />
+
+            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+              <div
+                style={{ transform: `scaleX(${barScale})` }}
+                className={`h-full w-full origin-left rounded-full transition-transform duration-200 ${
+                  status === "mastered"
+                    ? "bg-mastered-bar"
+                    : status === "in_progress"
+                      ? "bg-amber-bar"
+                      : "bg-accent"
+                }`}
+              />
+              <div
+                className="absolute bottom-0 top-0 w-0.5 bg-slate-900/70 dark:bg-white/70"
+                style={{ left: `${Math.min(99, thresholdPct)}%` }}
+                title={`Pass threshold: ${thresholdPct}%`}
+              />
+            </div>
+
+            <div className="mt-2.5 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+              <span>
+                Attempts:{" "}
+                <strong className="text-slate-900 dark:text-slate-100">
+                  {mastery?.correct_attempts ?? 0}/{mastery?.attempts ?? 0}
+                </strong>
+              </span>
+              <span>
+                Pass goal:{" "}
+                <strong className="text-slate-900 dark:text-slate-100">
+                  {thresholdPct}%
+                </strong>
+              </span>
+            </div>
           </section>
-        )}
 
-        {/* Prerequisites */}
-        <section className="space-y-2.5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Prerequisites ({prerequisites.length})
-          </h3>
-          {prerequisites.length === 0 ? (
-            <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/50 px-3 py-2.5 text-xs text-zinc-400">
-              Foundational concept with no prior prerequisites.
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {prerequisites.map((edge) => {
-                const src = nodeById.get(edge.source_node_id);
-                const srcMastery = masteryByNodeId.get(edge.source_node_id);
-                const srcPct = Math.round(
-                  (srcMastery?.p_mastery ?? graph.settings.p_init) * 100
-                );
-                const srcMastered =
-                  (srcMastery?.p_mastery ?? graph.settings.p_init) >=
-                  graph.settings.mastery_threshold;
-
-                return (
-                  <button
-                    key={edge.id}
-                    type="button"
-                    onClick={() => onSelectNode(edge.source_node_id)}
-                    className="w-full rounded-xl border border-zinc-800 bg-zinc-950/60 p-3 text-left transition hover:border-zinc-700 hover:bg-zinc-900"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-medium text-zinc-100">
-                        {src?.name ?? edge.source_key}
-                      </span>
-                      <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] ${
-                          srcMastered
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : "bg-zinc-800 text-zinc-300"
-                        }`}
-                      >
-                        {srcPct}%
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-400">
-                      <span>Weight: {edge.weight.toFixed(2)}</span>
-                      <span className="flex items-center gap-1 text-sky-400">
-                        Inspect <ArrowRight className="h-3 w-3" />
-                      </span>
-                    </div>
-                    {edge.rationale && (
-                      <p className="mt-1.5 text-xs leading-snug text-zinc-400">
-                        {edge.rationale}
-                      </p>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* Dependents */}
-        {dependents.length > 0 && (
+          {/* Summary */}
           <section className="space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Unlocks ({dependents.length})
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Summary
             </h3>
-            <div className="flex flex-wrap gap-2">
-              {dependents.map((edge) => {
-                const tgt = nodeById.get(edge.target_node_id);
-                return (
-                  <button
-                    key={edge.id}
-                    type="button"
-                    onClick={() => onSelectNode(edge.target_node_id)}
-                    className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+            <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+              {node.description && node.description.trim()
+                ? node.description
+                : "No summary available for this topic."}
+            </p>
+            {tags.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {tags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400"
                   >
-                    {tgt?.name ?? edge.target_key}
-                  </button>
-                );
-              })}
-            </div>
-        </section>
-        )}
+                    #{tag}
+                  </span>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Study Notes (single deduplicated block) */}
+          {node.notes_markdown && node.notes_markdown.trim() && (
+            <section className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-[#111827]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-accent-text">
+                  <BookOpen className="h-3.5 w-3.5" />
+                  Study Notes
+                </span>
+                {graph.source_mode === "syllabus" ? (
+                  <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    From Syllabus · AI Study Guide
+                  </span>
+                ) : (node.source_page_ranges ?? []).length > 0 ? (
+                  <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                    {(node.source_page_ranges ?? []).join(", ")}
+                  </span>
+                ) : null}
+              </div>
+              <SimpleMarkdown content={node.notes_markdown} />
+            </section>
+          )}
+
+          {/* Prerequisites */}
+          <section className="space-y-2.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Learn First ({prerequisites.length})
+            </h3>
+            {prerequisites.length === 0 ? (
+              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400">
+                Foundational topic — great place to start.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {prerequisites.map((edge) => {
+                  const src = nodeById.get(edge.source_node_id);
+                  const srcMastery = masteryByNodeId.get(edge.source_node_id);
+                  const srcPct = Math.round(
+                    (srcMastery?.p_mastery ?? graph.settings.p_init) * 100
+                  );
+                  const srcMastered =
+                    (srcMastery?.p_mastery ?? graph.settings.p_init) >=
+                    graph.settings.mastery_threshold;
+
+                  return (
+                    <button
+                      key={edge.id}
+                      type="button"
+                      onClick={() => onSelectNode(edge.source_node_id)}
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-left transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-[#111827] dark:hover:border-slate-700 dark:hover:bg-slate-800"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {src?.name ?? edge.source_key}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] ${
+                            srcMastered
+                              ? "bg-mastered-soft text-mastered-text"
+                              : "border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                          }`}
+                        >
+                          {srcPct}%
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                        <span>Weight: {edge.weight.toFixed(2)}</span>
+                        <span className="flex items-center gap-1 text-accent-text">
+                          Inspect <ArrowRight className="h-3 w-3" />
+                        </span>
+                      </div>
+                      {edge.rationale && (
+                        <p className="mt-1.5 text-xs leading-snug text-slate-600 dark:text-slate-300">
+                          {edge.rationale}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Dependents */}
+          {dependents.length > 0 && (
+            <section className="space-y-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Unlocks ({dependents.length})
+              </h3>
+              <div className="flex flex-wrap gap-2">
+                {dependents.map((edge) => {
+                  const tgt = nodeById.get(edge.target_node_id);
+                  return (
+                    <button
+                      key={edge.id}
+                      type="button"
+                      onClick={() => onSelectNode(edge.target_node_id)}
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-300 dark:hover:border-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                    >
+                      {tgt?.name ?? edge.target_key}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+        </div>
       </div>
 
-      <div className="space-y-2 border-t border-zinc-800 p-4">
+      {/* Solid opaque footer with Study & Practice action */}
+      <div className="shrink-0 space-y-2 border-t border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0F172A]">
         {packStatus === "failed" && (
-          <div className="space-y-2 rounded-xl border border-rose-800/70 bg-rose-950/35 p-3 text-xs text-rose-200">
+          <div className="space-y-2 rounded-xl border border-rose-border bg-rose-soft p-3 text-xs text-rose-text">
             <p className="leading-snug">
-              {node.pack_error?.trim() || "Study pack generation failed for this concept."}
+              {node.pack_error?.trim() || "Couldn't create notes & questions for this topic."}
             </p>
             {onRetryPack && (
               <button
                 type="button"
                 onClick={() => onRetryPack(node.id)}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-rose-500"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                Retry Study Pack
+                Retry Notes
               </button>
             )}
           </div>
@@ -320,20 +337,21 @@ export function NodeDetailDrawer({
           <button
             type="button"
             onClick={() => onPrioritizeNode(node.id)}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20"
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-accent-border bg-accent-soft px-4 py-2 text-xs font-semibold text-accent-text transition-opacity hover:opacity-90"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            Prioritize Study Pack Build
+            Create Notes First
           </button>
         )}
         <button
           type="button"
           onClick={() => onStartDiagnostic(node.id)}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400"
+          title="Focuses your quiz session on this topic until you switch"
+          className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-accent-fg transition-colors hover:bg-accent-hover"
         >
-          <Lock className="h-3.5 w-3.5" />
-          <Play className="h-3.5 w-3.5 fill-current" />
-          Study &amp; Practice (Locked)
+          <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+          <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+          Study This Topic
         </button>
       </div>
     </aside>

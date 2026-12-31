@@ -1,28 +1,33 @@
 "use client";
 
 import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { AnimatePresence, motion } from "framer-motion";
 import { RotateCcw } from "lucide-react";
-import { memo } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { ConceptFlowNode } from "@/lib/graphLayout";
+import { buttonTap, EASE_OUT } from "@/lib/motion";
 
-const STATUS_STYLES = {
+const STATUS_META = {
   mastered: {
-    container: "border-emerald-500/70 bg-emerald-950/35 hover:border-emerald-400",
-    badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
-    bar: "bg-emerald-400",
     label: "Mastered",
+    dot: "bg-[#10B981]",
+    text: "text-[#059669] dark:text-[#34D399]",
+    bar: "bg-[#10B981]",
+    accentBar: "bg-[#10B981]",
   },
   in_progress: {
-    container: "border-amber-500/70 bg-amber-950/30 hover:border-amber-400",
-    badge: "bg-amber-500/20 text-amber-300 border-amber-500/40",
-    bar: "bg-amber-400",
     label: "In Progress",
+    dot: "bg-[#D97706] dark:bg-[#F59E0B]",
+    text: "text-[#D97706] dark:text-[#F59E0B]",
+    bar: "bg-[#D97706] dark:bg-[#F59E0B]",
+    accentBar: "bg-[#D97706] dark:bg-[#F59E0B]",
   },
   unmastered: {
-    container: "border-zinc-700 bg-zinc-900/90 hover:border-zinc-500",
-    badge: "bg-zinc-800 text-zinc-300 border-zinc-700",
-    bar: "bg-sky-400",
-    label: "Unmastered",
+    label: "Not Started",
+    dot: "bg-slate-400 dark:bg-slate-500",
+    text: "text-slate-500 dark:text-slate-400",
+    bar: "bg-[#4F46E5] dark:bg-[#6366F1]",
+    accentBar: null,
   },
 } as const;
 
@@ -32,17 +37,40 @@ function ConceptNodeCardComponent({ data }: NodeProps<ConceptFlowNode>) {
     moduleLabel,
     difficultyTier,
     pMastery,
+    masteryThreshold,
     status,
     isSelected,
     isOnRootGapTrace,
     isRootGap,
     traceDepth,
     direction,
+    entranceIndex,
+    workspaceId,
     onRetryPack,
   } = data;
 
-  const palette = STATUS_STYLES[status];
+  const prevMasteryRef = useRef<number>(pMastery);
+  const enteredWorkspaceRef = useRef<string | null>(null);
+  const [pulseNonce, setPulseNonce] = useState(0);
+
+  // Track entrance strictly once per workspaceId mount (never re-runs on hover or selection)
+  const shouldAnimateEntrance = enteredWorkspaceRef.current !== workspaceId;
+  useEffect(() => {
+    enteredWorkspaceRef.current = workspaceId;
+  }, [workspaceId]);
+
+  // Pulse a soft emerald ring whenever a node newly crosses mastery_threshold
+  useEffect(() => {
+    const prev = prevMasteryRef.current;
+    prevMasteryRef.current = pMastery;
+    if (prev < masteryThreshold && pMastery >= masteryThreshold) {
+      setPulseNonce((n) => n + 1);
+    }
+  }, [pMastery, masteryThreshold]);
+
+  const meta = STATUS_META[status];
   const pct = Math.round(pMastery * 100);
+  const barScale = Math.max(0.04, Math.min(1, pMastery));
   const targetPos = direction === "LR" ? Position.Left : Position.Top;
   const sourcePos = direction === "LR" ? Position.Right : Position.Bottom;
 
@@ -51,115 +79,202 @@ function ConceptNodeCardComponent({ data }: NodeProps<ConceptFlowNode>) {
     (sum, n) => sum + (typeof n === "number" ? n : 0),
     0
   );
+
+  // Reserve emerald strictly for Mastered; Ready pill stays a quiet neutral slate pill.
   const packBadge =
     packStatus === "ready"
-      ? { label: `Ready · ${totalQs} Qs`, cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" }
+      ? {
+          label: `Ready · ${totalQs} Qs`,
+          cls: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400",
+        }
       : packStatus === "building"
-        ? { label: "Building…", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" }
+        ? {
+            label: "Building…",
+            cls: "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300",
+          }
         : packStatus === "failed"
-          ? { label: "Pack Failed", cls: "bg-rose-500/15 text-rose-300 border-rose-500/30" }
+          ? {
+              label: "Failed",
+              cls: "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-400",
+            }
           : packStatus === "queued"
-            ? { label: "Queued", cls: "bg-zinc-800 text-zinc-400 border-zinc-700" }
+            ? {
+                label: "Queued",
+                cls: "bg-slate-100 text-slate-500 dark:bg-slate-800/70 dark:text-slate-500",
+              }
             : null;
 
-  let ringClass = "";
-  if (isRootGap) {
-    ringClass =
-      "ring-2 ring-rose-500 border-rose-500 bg-rose-950/45 shadow-lg shadow-rose-950/60";
-  } else if (isOnRootGapTrace) {
-    ringClass = "ring-2 ring-rose-400/75 border-rose-400/80 bg-rose-950/25";
-  } else if (isSelected) {
-    ringClass = "ring-2 ring-sky-400 border-sky-400";
-  }
+  const stateRingClass = isRootGap
+    ? "cge-node-card--root-gap"
+    : isOnRootGapTrace
+      ? "cge-node-card--trace"
+      : isSelected
+        ? "cge-node-card--selected"
+        : status === "mastered"
+          ? "cge-node-card--mastered"
+          : "";
+
+  const leftAccentColor =
+    isRootGap || isOnRootGapTrace || packStatus === "failed"
+      ? "bg-[#F43F5E]"
+      : meta.accentBar;
+
+  const isInProgressBeacon =
+    status === "in_progress" &&
+    packStatus !== "failed" &&
+    !isRootGap &&
+    !isOnRootGapTrace;
+
+  const staggerDelay = Math.min(entranceIndex * 0.03, 0.36);
 
   return (
-    <div
-      className={`w-[264px] rounded-xl border p-3.5 text-left shadow-md backdrop-blur transition ${palette.container} ${ringClass}`}
+    <motion.div
+      initial={shouldAnimateEntrance ? { opacity: 0 } : false}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.24, delay: shouldAnimateEntrance ? staggerDelay : 0, ease: EASE_OUT }}
+      className="relative"
     >
+      {/* Expanding emerald pulse ring on newly mastered node */}
+      <AnimatePresence>
+        {pulseNonce > 0 && (
+          <motion.div
+            key={pulseNonce}
+            initial={{ opacity: 0.72, scale: 0.98 }}
+            animate={{ opacity: 0, scale: 1.09 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.85, ease: EASE_OUT }}
+            aria-hidden="true"
+            className="pointer-events-none absolute -inset-1 rounded-xl ring-2 ring-[#10B981]"
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Handles stay outside overflow-hidden card so connectors never clip */}
       <Handle
         type="target"
         position={targetPos}
-        className="!h-2.5 !w-2.5 !border-zinc-950 !bg-zinc-400"
+        className="cge-star-handle !z-20 !h-[7px] !w-[7px]"
       />
 
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <span className="truncate rounded-md border border-zinc-700/80 bg-zinc-950/70 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-zinc-300">
-          {moduleLabel}
-        </span>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {difficultyTier !== null && (
-            <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
-              T{difficultyTier}
-            </span>
-          )}
-          {isRootGap ? (
-            <span className="rounded bg-rose-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">
-              Root Gap
-            </span>
-          ) : isOnRootGapTrace && traceDepth !== null ? (
-            <span className="rounded bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
-              Trace #{traceDepth}
-            </span>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="mb-2.5">
-        <div className="flex items-start justify-between gap-2">
-          <div className="truncate text-sm font-semibold text-zinc-100">{concept.name}</div>
-          {packBadge && (
-            <span
-              className={`shrink-0 rounded border px-1.5 py-0.5 text-[9px] font-medium ${packBadge.cls}`}
-            >
-              {packBadge.label}
-            </span>
-          )}
-        </div>
-        <div className="truncate font-mono text-[11px] text-zinc-400">
-          {concept.concept_key}
-        </div>
-      </div>
-
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className={`rounded border px-1.5 py-0.5 font-medium ${palette.badge}`}>
-            {palette.label}
-          </span>
-          <span className="font-mono font-semibold text-zinc-200">{pct}%</span>
-        </div>
-        <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-          <div
-            className={`h-full rounded-full transition-all duration-300 ${
-              isRootGap ? "bg-rose-500" : palette.bar
-            }`}
-            style={{ width: `${Math.max(4, Math.min(100, pct))}%` }}
+      {/* Crisp flat-elevated Linear/Vercel card (physically stationary on hover) */}
+      <div className={`cge-node-card w-[264px] ${stateRingClass}`}>
+        {leftAccentColor && (
+          <span
+            aria-hidden="true"
+            className={`absolute bottom-0 left-0 top-0 w-[3px] ${leftAccentColor}`}
           />
+        )}
+
+        <div className="px-3.5 py-3 pl-4">
+          {/* Top micro-metadata row */}
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="truncate text-[10px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              {moduleLabel}
+            </span>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {isRootGap ? (
+                <span className="rounded bg-[#F43F5E] px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                  Review First
+                </span>
+              ) : isOnRootGapTrace && traceDepth !== null ? (
+                <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
+                  Step #{traceDepth}
+                </span>
+              ) : packBadge ? (
+                <span
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${packBadge.cls}`}
+                >
+                  {packBadge.label}
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Concept title — allows clean wrapping up to 2 lines, no raw snake_case slug */}
+          <h3 className="mb-2.5 line-clamp-2 text-[13.5px] font-semibold leading-snug text-slate-900 dark:text-slate-100">
+            {concept.name}
+          </h3>
+
+          {/* Compact status row + thin 3px progress bar */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className={`flex items-center gap-1.5 font-medium ${packStatus === "failed" ? "text-[#E11D48] dark:text-[#FB7185]" : meta.text}`}>
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    packStatus === "failed" ? "bg-[#F43F5E]" : meta.dot
+                  } ${isInProgressBeacon ? "cge-beacon-dot" : ""}`}
+                />
+                {packStatus === "failed" ? "Pack failed" : meta.label}
+              </span>
+              <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-700 dark:text-slate-200">
+                {pct}%
+              </span>
+            </div>
+
+            <div className="h-[3px] w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-800">
+              <motion.div
+                className={`h-full w-full origin-left rounded-full ${
+                  isRootGap ? "bg-[#F43F5E]" : meta.bar
+                }`}
+                initial={false}
+                animate={{ scaleX: barScale }}
+                transition={{ type: "spring", stiffness: 260, damping: 28 }}
+              />
+            </div>
+          </div>
+
+          {packStatus === "failed" && onRetryPack && (
+            <motion.button
+              type="button"
+              whileTap={buttonTap}
+              onClick={(event) => {
+                event.stopPropagation();
+                onRetryPack(concept.id);
+              }}
+              title={concept.pack_error ?? "Retry creating notes & questions"}
+              className="nodrag nopan mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Retry Notes
+            </motion.button>
+          )}
         </div>
       </div>
-
-      {packStatus === "failed" && onRetryPack && (
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation();
-            onRetryPack(concept.id);
-          }}
-          title={concept.pack_error ?? "Retry building this study pack"}
-          className="nodrag nopan mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-950/60 px-2.5 py-1.5 text-[11px] font-semibold text-rose-100 transition hover:bg-rose-900/70"
-        >
-          <RotateCcw className="h-3 w-3" />
-          Retry Study Pack
-        </button>
-      )}
 
       <Handle
         type="source"
         position={sourcePos}
-        className="!h-2.5 !w-2.5 !border-zinc-950 !bg-zinc-400"
+        className="cge-star-handle !z-20 !h-[7px] !w-[7px]"
       />
-    </div>
+    </motion.div>
   );
 }
 
-export const ConceptNodeCard = memo(ConceptNodeCardComponent);
+function areNodePropsEqual(
+  prev: NodeProps<ConceptFlowNode>,
+  next: NodeProps<ConceptFlowNode>
+): boolean {
+  const a = prev.data;
+  const b = next.data;
+  return (
+    a.workspaceId === b.workspaceId &&
+    a.concept.id === b.concept.id &&
+    a.concept.name === b.concept.name &&
+    a.concept.pack_status === b.concept.pack_status &&
+    a.concept.pack_error === b.concept.pack_error &&
+    a.concept.question_counts_by_type === b.concept.question_counts_by_type &&
+    a.pMastery === b.pMastery &&
+    a.masteryThreshold === b.masteryThreshold &&
+    a.status === b.status &&
+    a.isSelected === b.isSelected &&
+    a.isOnRootGapTrace === b.isOnRootGapTrace &&
+    a.isRootGap === b.isRootGap &&
+    a.traceDepth === b.traceDepth &&
+    a.direction === b.direction &&
+    a.moduleLabel === b.moduleLabel &&
+    a.difficultyTier === b.difficultyTier
+  );
+}
+
+export const ConceptNodeCard = memo(ConceptNodeCardComponent, areNodePropsEqual);

@@ -1,8 +1,8 @@
 "use client";
 
+import { AnimatePresence, motion } from "framer-motion";
 import {
   FileUp,
-  Loader2,
   Lock,
   Network,
   SlidersHorizontal,
@@ -14,6 +14,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ConceptGraphCanvas } from "@/components/ConceptGraphCanvas";
 import { DiagnosticPanel } from "@/components/DiagnosticPanel";
 import { NodeDetailDrawer } from "@/components/NodeDetailDrawer";
+import { OrbitalCore } from "@/components/OrbitalCore";
+import { GraphCanvasSkeleton } from "@/components/Skeleton";
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { buttonTap, EASE_OUT, modalBackdrop, modalPanel } from "@/lib/motion";
 import {
   getPublicDemoQuestion,
   getPublicWorkspaceGraph,
@@ -290,13 +294,13 @@ export default function ExplorePage() {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+    <div className="flex h-screen flex-col overflow-hidden bg-canvas text-primary">
       {/* Guest Preview Banner */}
-      <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-center text-xs text-amber-200">
+      <div className="shrink-0 border-b border-amber-border bg-amber-soft px-5 py-2 text-center text-xs text-amber-text">
         Guest Preview — progress isn&apos;t saved.{" "}
         <Link
           href="/signup"
-          className="font-semibold text-amber-100 underline decoration-amber-300/70 underline-offset-2 hover:text-white"
+          className="font-semibold text-primary underline decoration-amber-sem/70 underline-offset-2 hover:opacity-80"
         >
           Sign up free
         </Link>{" "}
@@ -304,18 +308,18 @@ export default function ExplorePage() {
       </div>
 
       {/* Top Navigation Bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-900/80 px-5 py-3 backdrop-blur">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-header-border bg-header px-5 py-3">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-accent-border bg-accent-soft text-accent-text">
               <Network className="h-4 w-4" />
             </div>
             <div>
-              <h1 className="text-sm font-semibold tracking-tight text-zinc-100">
+              <h1 className="text-sm font-semibold tracking-tight text-primary">
                 Adaptive Concept-Graph Engine
               </h1>
-              <p className="text-[11px] text-zinc-400">
-                Public Showcase Explorer (Read-Only)
+              <p className="text-[11px] text-muted">
+                Public Courses (Preview)
               </p>
             </div>
           </div>
@@ -329,7 +333,7 @@ export default function ExplorePage() {
                 id="public-workspace-select"
                 value={activeWorkspaceId ?? ""}
                 onChange={(e) => setActiveWorkspaceId(e.target.value || null)}
-                className="max-w-[280px] rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm font-medium text-zinc-100 focus:border-sky-500 focus:outline-none"
+                className="max-w-[280px] rounded-xl border border-border-strong bg-subtle px-3 py-1.5 text-sm font-medium text-primary focus:border-accent focus:outline-none"
               >
                 {workspaces.map((ws) => (
                   <option key={ws.workspace_id} value={ws.workspace_id}>
@@ -337,68 +341,78 @@ export default function ExplorePage() {
                   </option>
                 ))}
               </select>
+              {graph && graph.source_mode === "syllabus" && (
+                <span className="hidden rounded-full border border-border-subtle bg-subtle px-2.5 py-1 text-[11px] font-medium text-secondary xl:inline-flex">
+                  From Syllabus · AI Study Guide
+                </span>
+              )}
             </div>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <ThemeToggle />
+
           <Link
             href="/login"
-            className="rounded-xl border border-zinc-700 bg-zinc-950/80 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+            className="rounded-xl border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium text-secondary transition hover:border-border-strong hover:bg-hover hover:text-primary"
           >
             Log In
           </Link>
 
           <Link
             href="/signup"
-            className="rounded-xl bg-sky-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400"
+            className="rounded-xl bg-accent px-3 py-1.5 text-xs font-semibold text-accent-fg transition hover:bg-accent-hover"
           >
             Sign Up Free
           </Link>
 
-          <button
+          <motion.button
             type="button"
+            whileTap={buttonTap}
             onClick={() => setAuthPromptAction("workspace settings")}
-            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+            className="flex items-center gap-1.5 rounded-xl border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium text-secondary transition hover:border-border-strong hover:bg-hover hover:text-primary"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
             Settings
-          </button>
+          </motion.button>
 
           {graph && (
-            <button
+            <motion.button
               type="button"
+              whileTap={buttonTap}
               onClick={() => void requestSampleQuestion()}
-              className="flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25"
+              className="flex items-center gap-1.5 rounded-xl border border-accent-border bg-accent-soft px-3 py-1.5 text-xs font-semibold text-accent-text transition hover:opacity-90"
             >
               <Sparkles className="h-3.5 w-3.5" />
               Try Sample Question
-            </button>
+            </motion.button>
           )}
 
-          <button
+          <motion.button
             type="button"
+            whileTap={buttonTap}
             onClick={() => setAuthPromptAction("upload your own syllabus")}
-            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white"
+            className="flex items-center gap-1.5 rounded-xl border border-border-strong bg-surface px-3.5 py-1.5 text-xs font-medium text-primary transition hover:bg-hover"
           >
-            <FileUp className="h-3.5 w-3.5" />
+            <FileUp className="h-3.5 w-3.5 text-accent-text" />
             Upload Syllabus
-          </button>
+          </motion.button>
         </div>
       </header>
 
       {/* Error Strip */}
       {globalError && (
-        <div className="shrink-0 border-b border-zinc-800 px-5 py-2 text-xs">
+        <div className="shrink-0 border-b border-border-subtle bg-rose-soft px-5 py-2 text-xs">
           <div
             role="alert"
-            className="flex items-center justify-between text-rose-300"
+            className="flex items-center justify-between text-rose-text"
           >
             <span>{globalError}</span>
             <button
               type="button"
               onClick={() => setGlobalError(null)}
-              className="underline hover:text-rose-200"
+              className="font-medium underline hover:opacity-80"
             >
               Dismiss
             </button>
@@ -407,13 +421,16 @@ export default function ExplorePage() {
       )}
 
       {/* Main Content */}
-      <main className="relative flex min-h-0 flex-1 overflow-hidden">
-        <div className="relative flex-1 overflow-hidden">
+      <main className="relative isolate flex min-h-0 flex-1 overflow-hidden bg-canvas">
+        {graph && !loadingWorkspaces && !loadingGraph && (
+          <div className="pointer-events-none absolute bottom-5 right-5 z-0 hidden lg:block">
+            <OrbitalCore size="sm" paused />
+          </div>
+        )}
+
+        <div className="relative z-10 flex-1 overflow-hidden">
           {loadingWorkspaces || loadingGraph ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-zinc-400">
-              <Loader2 className="h-7 w-7 animate-spin text-sky-400" />
-              <p className="text-sm">Loading public concept graphs...</p>
-            </div>
+            <GraphCanvasSkeleton label="Loading public courses..." />
           ) : graph ? (
             <ConceptGraphCanvas
               graph={graph}
@@ -429,31 +446,37 @@ export default function ExplorePage() {
               onClearRootGapTrace={() => setRootGapTrace([])}
             />
           ) : (
-            <div className="flex h-full flex-col items-center justify-center gap-5 px-6 text-center">
-              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 text-sky-400">
-                <Network className="h-7 w-7" />
-              </div>
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.32, ease: EASE_OUT }}
+              className="flex h-full flex-col items-center justify-center gap-6 px-6 text-center"
+              style={{
+                backgroundImage: "radial-gradient(var(--canvas-dot) 1px, transparent 1px)",
+                backgroundSize: "24px 24px",
+              }}
+            >
+              <OrbitalCore size="lg" />
               <div className="max-w-md space-y-2">
-                <h2 className="text-xl font-semibold text-zinc-100">
-                  No Public Showcase Workspaces Yet
+                <h2 className="text-xl font-semibold text-primary">
+                  No Public Courses Yet
                 </h2>
-                <p className="text-sm text-zinc-400">
-                  Workspace owners can enable Public Guest Preview in their workspace
-                  settings. Sign up free to upload a syllabus PDF and build your own
-                  concept graph.
+                <p className="text-sm text-muted">
+                  Course owners can enable Public Guest Preview in their settings. Sign up
+                  free to upload your syllabus or notes PDF and build your own topic map.
                 </p>
               </div>
               <Link
                 href="/signup"
-                className="flex items-center gap-2 rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400"
+                className="flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-accent-fg shadow-sm transition hover:bg-accent-hover"
               >
                 Sign Up Free
               </Link>
-            </div>
+            </motion.div>
           )}
         </div>
 
-        {/* Right Panel: Sample Question Diagnostic or Node Detail */}
+        {/* Right Panel: Sample Question Diagnostic or Solid Opaque Node Detail */}
         {graph && diagnosticOpen ? (
           <DiagnosticPanel
             isOpen={diagnosticOpen}
@@ -497,65 +520,80 @@ export default function ExplorePage() {
       </main>
 
       {/* Sign Up / Log In Prompt Modal */}
-      {authPromptAction && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="guest-auth-prompt-title"
-        >
-          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
-                  <Lock className="h-4 w-4" />
+      <AnimatePresence>
+        {authPromptAction && (
+          <motion.div
+            key="guest-auth-backdrop"
+            variants={modalBackdrop}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+            style={{ backgroundColor: "var(--backdrop-overlay)" }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="guest-auth-prompt-title"
+          >
+            <motion.div
+              key="guest-auth-panel"
+              variants={modalPanel}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              className="w-full max-w-md rounded-2xl border border-border-subtle bg-surface p-6"
+              style={{ boxShadow: "var(--shadow-elevated)" }}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent-text">
+                    <Lock className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2
+                      id="guest-auth-prompt-title"
+                      className="text-base font-semibold text-primary"
+                    >
+                      Create a Free Account
+                    </h2>
+                    <p className="text-xs text-muted">
+                      Sign up or log in to {authPromptAction}.
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h2
-                    id="guest-auth-prompt-title"
-                    className="text-base font-semibold text-zinc-100"
-                  >
-                    Create a Free Account
-                  </h2>
-                  <p className="text-xs text-zinc-400">
-                    Sign up or log in to {authPromptAction}.
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setAuthPromptAction(null)}
+                  className="rounded-lg p-1 text-muted hover:bg-hover hover:text-primary"
+                  aria-label="Close prompt"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setAuthPromptAction(null)}
-                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                aria-label="Close prompt"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
 
-            <p className="mt-4 text-sm text-zinc-300">
-              Guest Preview is read-only so you can explore public concept graphs and
-              sample questions without saving progress. Create a free account to
-              upload your own syllabus PDF, customize BKT parameters, and persist your
-              mastery history.
-            </p>
+              <p className="mt-4 text-sm text-secondary">
+                Guest Preview is read-only so you can explore public topic maps and
+                sample questions without saving progress. Create a free account to
+                upload your own PDF, customize quiz settings, and save your progress.
+              </p>
 
-            <div className="mt-6 flex justify-end gap-2.5">
-              <Link
-                href="/login"
-                className="rounded-xl border border-zinc-700 px-4 py-2 text-sm font-medium text-zinc-200 transition hover:bg-zinc-800"
-              >
-                Log In
-              </Link>
-              <Link
-                href="/signup"
-                className="rounded-xl bg-sky-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400"
-              >
-                Sign Up Free
-              </Link>
-            </div>
-          </div>
-        </div>
-      )}
+              <div className="mt-6 flex justify-end gap-2.5">
+                <Link
+                  href="/login"
+                  className="rounded-xl border border-border-subtle bg-surface px-4 py-2 text-sm font-medium text-secondary transition hover:bg-hover hover:text-primary"
+                >
+                  Log In
+                </Link>
+                <Link
+                  href="/signup"
+                  className="rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-fg transition hover:bg-accent-hover"
+                >
+                  Sign Up Free
+                </Link>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

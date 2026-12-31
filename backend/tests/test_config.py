@@ -10,10 +10,12 @@ from tests.conftest import make_test_settings
 
 def test_cors_origins_parses_comma_separated_and_json() -> None:
     """CORS_ORIGINS should accept both comma-separated strings and JSON arrays."""
-    csv_settings = make_test_settings(cors_origins="http://localhost:3000, https://app.example.com")
+    csv_settings = make_test_settings(
+        cors_origins="http://localhost:3000/, https://app.example.com/"
+    )
     assert csv_settings.cors_origins == ["http://localhost:3000", "https://app.example.com"]
 
-    json_settings = make_test_settings(cors_origins='["http://localhost:3000"]')
+    json_settings = make_test_settings(cors_origins='["http://localhost:3000/"]')
     assert json_settings.cors_origins == ["http://localhost:3000"]
 
 
@@ -80,6 +82,9 @@ def test_default_llm_timeout_and_prefetch_config(test_settings: Settings) -> Non
     assert minimal.gemini_diagnostic_thinking_budget == 0
     assert minimal.gemini_extraction_temperature == 0.0
     assert minimal.study_pack_concurrency == 3
+    assert minimal.max_graph_extract_chars == 60000
+    assert minimal.graph_extract_timeout_retries == 1
+    assert minimal.graph_extract_retry_backoff_seconds == 2.0
     assert minimal.max_questions_per_concept_safety_cap == 25
     assert minimal.short_answer_keyword_pass_ratio == 0.6
     assert minimal.long_answer_keyword_pass_ratio == 0.55

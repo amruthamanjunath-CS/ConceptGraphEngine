@@ -1,8 +1,10 @@
 "use client";
 
+import { AnimatePresence, motion } from "framer-motion";
 import {
   BookOpenText,
   Columns2,
+  FileText,
   FileUp,
   Loader2,
   Lock,
@@ -12,9 +14,11 @@ import {
   Sparkles,
   Trash2,
   User as UserIcon,
+  UserCog,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AccountSettingsModal } from "@/components/AccountSettingsModal";
 import { ConceptGraphCanvas } from "@/components/ConceptGraphCanvas";
 import { ConfirmDeleteWorkspaceModal } from "@/components/ConfirmDeleteWorkspaceModal";
 import {
@@ -22,11 +26,17 @@ import {
   type DiagnosticViewMode,
 } from "@/components/DiagnosticPanel";
 import { NodeDetailDrawer } from "@/components/NodeDetailDrawer";
+import { OrbitalCore } from "@/components/OrbitalCore";
+import { PastPaperView } from "@/components/PastPaperView";
 import { SettingsModal } from "@/components/SettingsModal";
+import { AuthSkeleton, GraphCanvasSkeleton } from "@/components/Skeleton";
+import { ThemeToggle } from "@/components/ThemeToggle";
 import { UploadSyllabusModal } from "@/components/UploadSyllabusModal";
+import { buttonTap, EASE_OUT, SPRING_SNAPPY } from "@/lib/motion";
 import {
   ApiError,
   deleteWorkspace,
+  generateMoreNodeQuestions,
   generateNodeFormatQuestions,
   getCurrentUser,
   getNextDiagnosticQuestion,
@@ -60,6 +70,8 @@ function isWrittenQuestionType(fmt: QuestionType): boolean {
   return fmt === "short_answer" || fmt === "long_answer" || fmt === "applied";
 }
 
+type WorkspaceViewMode = DiagnosticViewMode | "past_paper";
+
 export default function HomePage() {
   const router = useRouter();
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
@@ -81,24 +93,27 @@ export default function HomePage() {
   // Modals
   const [uploadOpen, setUploadOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingWorkspace, setDeletingWorkspace] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Diagnostic, View Mode & Topic Lock state
-  const [viewMode, setViewMode] = useState<DiagnosticViewMode>("graph");
-  const [fitViewTick, setFitViewTick] = useState(0);
+  const [viewMode, setViewMode] = useState<WorkspaceViewMode>("graph");
   const [diagnosticOpen, setDiagnosticOpen] = useState(false);
   const [questionType, setQuestionType] = useState<QuestionType>("mcq");
   const [lockedNodeId, setLockedNodeId] = useState<string | null>(null);
   const [loadingNextQuestion, setLoadingNextQuestion] = useState(false);
   const [generatingFormat, setGeneratingFormat] = useState(false);
+  const [generatingMore, setGeneratingMore] = useState(false);
   const [prioritizingNodeIds, setPrioritizingNodeIds] = useState<string[]>([]);
   const [submittingAnswer, setSubmittingAnswer] = useState(false);
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
   const [nextResponse, setNextResponse] = useState<DiagnosticNextResponse | null>(null);
   const [submitResponse, setSubmitResponse] = useState<DiagnosticSubmitResponse | null>(null);
   const topicSessionTokenRef = useRef(0);
+  const skipNextAutoLoadRef = useRef<string | null>(null);
+  const [canvasMountVersion, setCanvasMountVersion] = useState(0);
 
   const masteryByNodeId = useMemo(() => {
     const map = new Map<string, NodeMasteryRead>();
@@ -126,7 +141,7 @@ export default function HomePage() {
     if (!graph) {
       return null;
     }
-    const id = lockedNodeId ?? nextResponse?.question?.node_id ?? selectedNodeId;
+    const id = lockedNodeId ?? selectedNodeId ?? nextResponse?.question?.node_id;
     if (id) {
       return graph.nodes.find((n) => n.id === id) ?? null;
     }
@@ -165,8 +180,10 @@ export default function HomePage() {
   }, [router]);
 
   const loadWorkspaceDetail = useCallback(
-    async (workspaceId: string) => {
-      setLoadingGraph(true);
+    async (workspaceId: string, options?: { silent?: boolean }) => {
+      if (!options?.silent) {
+        setLoadingGraph(true);
+      }
       setGlobalError(null);
       try {
         const [graphData, masteryData] = await Promise.all([
@@ -175,52 +192,70 @@ export default function HomePage() {
         ]);
         setGraph(graphData);
         setMasteryNodes(masteryData.nodes);
+        return graphData;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           handleUnauthorized();
-          return;
+          return null;
         }
         setGlobalError(
           err instanceof Error ? err.message : "Failed to load workspace graph."
         );
+        return null;
       } finally {
-        setLoadingGraph(false);
+        if (!options?.silent) {
+          setLoadingGraph(false);
+        }
       }
     },
     [handleUnauthorized]
   );
 
   const refreshWorkspaces = useCallback(
-    async (preferredWorkspaceId?: string | null) => {
-      setLoadingWorkspaces(true);
+    async (preferredWorkspaceId?: string | null, options?: { silent?: boolean }) => {
+      if (!options?.silent) {
+        setLoadingWorkspaces(true);
+      }
       setGlobalError(null);
       try {
         const res = await listWorkspaces();
         setWorkspaces(res.workspaces);
 
         const savedId = preferredWorkspaceId ?? getSavedWorkspaceId();
+        const preferredMatch = preferredWorkspaceId
+          ? res.workspaces.find((ws) => ws.workspace_id === preferredWorkspaceId) ?? null
+          : null;
         const match =
+          preferredMatch ??
           res.workspaces.find((ws) => ws.workspace_id === savedId) ??
           res.workspaces[0] ??
           null;
 
-        const nextId = match ? match.workspace_id : null;
+        const nextId = preferredWorkspaceId
+          ? preferredMatch?.workspace_id ?? preferredWorkspaceId
+          : match
+            ? match.workspace_id
+            : null;
         setActiveWorkspaceId(nextId);
         saveActiveWorkspaceId(nextId);
         if (!nextId) {
           setGraph(null);
           setMasteryNodes([]);
         }
+        return nextId;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           handleUnauthorized();
-          return;
+          return null;
         }
         setGlobalError(
           err instanceof Error ? err.message : "Failed to fetch workspaces from API."
         );
+        return preferredWorkspaceId ?? null;
       } finally {
-        setLoadingWorkspaces(false);
+        if (!options?.silent) {
+          setLoadingWorkspaces(false);
+        }
       }
     },
     [handleUnauthorized]
@@ -261,6 +296,10 @@ export default function HomePage() {
     if (!activeWorkspaceId || !currentUser) {
       return;
     }
+    const skipFetch = skipNextAutoLoadRef.current === activeWorkspaceId;
+    if (skipFetch) {
+      skipNextAutoLoadRef.current = null;
+    }
     setSelectedNodeId(null);
     setLockedNodeId(null);
     setRootGapTrace([]);
@@ -270,7 +309,9 @@ export default function HomePage() {
     setDiagnosticError(null);
     setNextResponse(null);
     setSubmitResponse(null);
-    void loadWorkspaceDetail(activeWorkspaceId);
+    if (!skipFetch) {
+      void loadWorkspaceDetail(activeWorkspaceId);
+    }
   }, [activeWorkspaceId, currentUser, loadWorkspaceDetail]);
 
   // Live background study-pack polling while workspace is processing, any node is building, or user requested note generation
@@ -373,11 +414,8 @@ export default function HomePage() {
   }, [activeWorkspaceId, currentUser, handleUnauthorized]);
 
   const switchViewMode = useCallback(
-    (nextMode: DiagnosticViewMode) => {
+    (nextMode: WorkspaceViewMode) => {
       setViewMode(nextMode);
-      if (nextMode === "graph" || nextMode === "split") {
-        setFitViewTick((prev) => prev + 1);
-      }
       if (nextMode === "split" || nextMode === "focus") {
         setDiagnosticOpen(true);
       }
@@ -488,7 +526,7 @@ export default function HomePage() {
       });
       try {
         const res = await retryNodeStudyPack(activeWorkspaceId, nodeId);
-        setStatusNotice(res.message || "Retrying study pack generation.");
+        setStatusNotice(res.message || "Retrying notes & questions...");
         if (!res.scheduled && res.pack_status === "ready") {
           const freshGraph = await getWorkspaceGraph(activeWorkspaceId);
           setGraph(freshGraph);
@@ -501,7 +539,7 @@ export default function HomePage() {
           return;
         }
         const msg =
-          err instanceof Error ? err.message : "Failed to retry study pack.";
+          err instanceof Error ? err.message : "Failed to retry notes & questions.";
         setGraph((prev) => {
           if (!prev || prev.workspace_id !== activeWorkspaceId) return prev;
           return {
@@ -588,7 +626,7 @@ export default function HomePage() {
           return;
         }
         setDiagnosticError(
-          err instanceof Error ? err.message : "Failed to load diagnostic question."
+          err instanceof Error ? err.message : "Failed to load practice question."
         );
       } finally {
         setLoadingNextQuestion(false);
@@ -698,6 +736,100 @@ export default function HomePage() {
     [activeWorkspaceId, currentUser, lockedNodeId, handleUnauthorized, requestDiagnosticQuestion]
   );
 
+  const handleGenerateMore = useCallback(
+    async (nodeId: string, fmt: QuestionType) => {
+      if (!activeWorkspaceId || !currentUser || generatingMore) {
+        return;
+      }
+      setGeneratingMore(true);
+      setDiagnosticError(null);
+      try {
+        const res = await generateMoreNodeQuestions(activeWorkspaceId, nodeId, {
+          question_type: fmt,
+          count: 3,
+        });
+        // Update node's Ready · X Qs badge and format tab counts immediately (no page refresh)
+        setGraph((prev) => {
+          if (!prev || prev.workspace_id !== activeWorkspaceId) return prev;
+          return {
+            ...prev,
+            enabled_question_types: prev.enabled_question_types?.includes(fmt)
+              ? prev.enabled_question_types
+              : [...(prev.enabled_question_types ?? []), fmt],
+            nodes: prev.nodes.map((n) =>
+              n.id === nodeId
+                ? {
+                    ...n,
+                    pack_status: n.pack_status === "ready" ? n.pack_status : "ready",
+                    question_counts_by_type: {
+                      ...(n.question_counts_by_type ?? {}),
+                      [fmt]: res.total_count_for_format,
+                    },
+                  }
+                : n
+            ),
+          };
+        });
+
+        setNextResponse((prev) => {
+          if (!prev) {
+            const firstNew = res.questions[0] ?? null;
+            if (!firstNew) return prev;
+            return {
+              workspace_id: activeWorkspaceId,
+              user_id: currentUser.id,
+              status: "ok",
+              all_mastered: false,
+              selection_reason: "topic_locked",
+              locked_node_id: lockedNodeId ?? nodeId,
+              available_unseen_count: res.generated_count,
+              total_question_count: res.total_count_for_format,
+              question: firstNew,
+            };
+          }
+          const wasExhausted =
+            prev.status === "topic_exhausted" ||
+            prev.status === "format_not_generated" ||
+            prev.question === null;
+          if (wasExhausted && res.questions[0]) {
+            return {
+              ...prev,
+              status: "ok",
+              question: res.questions[0],
+              available_unseen_count: res.generated_count,
+              total_question_count: res.total_count_for_format,
+            };
+          }
+          return {
+            ...prev,
+            available_unseen_count:
+              (prev.available_unseen_count ?? 0) + res.generated_count,
+            total_question_count: res.total_count_for_format,
+          };
+        });
+
+        setStatusNotice(
+          `Added ${res.generated_count} new ${fmt.replace("_", " ")} question${
+            res.generated_count === 1 ? "" : "s"
+          }.`
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        setDiagnosticError(
+          err instanceof Error
+            ? err.message
+            : "Could not generate more questions right now."
+        );
+      } finally {
+        setGeneratingMore(false);
+      }
+    },
+    [activeWorkspaceId, currentUser, generatingMore, lockedNodeId, handleUnauthorized]
+  );
+
   async function handleSubmitDiagnostic(questionId: string, userAnswer: string) {
     if (!activeWorkspaceId || !currentUser) {
       return;
@@ -724,31 +856,65 @@ export default function HomePage() {
         return;
       }
       setDiagnosticError(
-        err instanceof Error ? err.message : "Failed to submit diagnostic answer."
+        err instanceof Error ? err.message : "Failed to submit your answer."
       );
     } finally {
       setSubmittingAnswer(false);
     }
   }
 
-  async function handleUploadSuccess(created: WorkspaceIngestResponse) {
-    if (created.reused_existing) {
-      setStatusNotice(
-        `Reused existing canonical roadmap for "${created.title}" (${created.node_count} concepts, 0 LLM calls).`
-      );
-    } else if (created.ingest_status === "processing") {
-      setStatusNotice(
-        `Building study packs for "${created.title}" in the background (${created.ingest_stage ?? "processing"}).`
-      );
-    } else {
-      setStatusNotice(
-        created.dropped_edges.length > 0
-          ? `Ingested "${created.title}" (${created.node_count} concepts, ${created.dropped_edges.length} cyclic edges pruned).`
-          : `Ingested "${created.title}" (${created.node_count} concepts, ${created.edge_count} edges).`
-      );
-    }
-    await refreshWorkspaces(created.workspace_id);
-  }
+  const handleUploadSuccess = useCallback(
+    async (created: WorkspaceIngestResponse) => {
+      if (created.reused_existing) {
+        setStatusNotice(
+          `Loaded saved topic map for "${created.title}" (${created.node_count} topics).`
+        );
+      } else if (created.ingest_status === "processing") {
+        setStatusNotice(
+          `Creating notes & questions for "${created.title}" in the background...`
+        );
+      } else {
+        setStatusNotice(
+          `Added "${created.title}" (${created.node_count} topics, ${created.edge_count} connections).`
+        );
+      }
+      await refreshWorkspaces(created.workspace_id, { silent: true });
+    },
+    [refreshWorkspaces]
+  );
+
+  const handleOpenUploadedWorkspace = useCallback(
+    async (workspaceId: string) => {
+      skipNextAutoLoadRef.current = workspaceId;
+      setSelectedNodeId(null);
+      setLockedNodeId(null);
+      setRootGapTrace([]);
+      setViewMode("graph");
+      setDiagnosticOpen(false);
+      setPrioritizingNodeIds([]);
+      setDiagnosticError(null);
+      setNextResponse(null);
+      setSubmitResponse(null);
+
+      // Await workspace list AND graph/mastery before the modal closes
+      const [resolvedId, loadedGraph] = await Promise.all([
+        refreshWorkspaces(workspaceId, { silent: true }),
+        loadWorkspaceDetail(workspaceId, { silent: true }),
+      ]);
+
+      const targetId = resolvedId ?? workspaceId;
+      setActiveWorkspaceId(targetId);
+      saveActiveWorkspaceId(targetId);
+
+      if (!loadedGraph) {
+        skipNextAutoLoadRef.current = null;
+      }
+
+      // Ensure ConceptGraphCanvas mounts fresh inside its visible non-zero container
+      setCanvasMountVersion((prev) => prev + 1);
+    },
+    [loadWorkspaceDetail, refreshWorkspaces]
+  );
 
   async function handleSettingsSaved(
     updated: WorkspaceBKTSettings,
@@ -834,30 +1000,40 @@ export default function HomePage() {
     router.replace("/login");
   }
 
+  function handleAccountDeleted() {
+    setAccountOpen(false);
+    clearSession();
+    setCurrentUser(null);
+    setWorkspaces([]);
+    setActiveWorkspaceId(null);
+    setGraph(null);
+    setMasteryNodes([]);
+    router.replace("/signup");
+  }
+
+  const isWorkspaceSyncing =
+    Boolean(activeWorkspaceId) &&
+    (!graph || graph.workspace_id !== activeWorkspaceId);
+
   if (checkingAuth || !currentUser) {
-    return (
-      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-zinc-950 text-zinc-400">
-        <Loader2 className="h-7 w-7 animate-spin text-sky-400" />
-        <p className="text-sm">Verifying session...</p>
-      </div>
-    );
+    return <AuthSkeleton />;
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+    <div className="flex h-screen flex-col overflow-hidden bg-canvas text-primary">
       {/* Top Navigation Bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-900/80 px-5 py-3 backdrop-blur">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-header-border bg-header px-5 py-3">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-accent-border bg-accent-soft text-accent-text">
               <Network className="h-4 w-4" />
             </div>
             <div>
-              <h1 className="text-sm font-semibold tracking-tight text-zinc-100">
+              <h1 className="text-sm font-semibold tracking-tight text-primary">
                 Adaptive Concept-Graph Engine
               </h1>
-              <p className="text-[11px] text-zinc-400">
-                Prerequisite DAG &amp; BKT Root-Gap Diagnostics
+              <p className="text-[11px] text-muted">
+                Your interactive topic map &amp; adaptive study guide
               </p>
             </div>
           </div>
@@ -876,7 +1052,7 @@ export default function HomePage() {
                   setActiveWorkspaceId(nextId);
                   saveActiveWorkspaceId(nextId);
                 }}
-                className="max-w-[260px] rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm font-medium text-zinc-100 focus:border-sky-500 focus:outline-none"
+                className="max-w-[260px] rounded-xl border border-border-strong bg-subtle px-3 py-1.5 text-sm font-medium text-primary focus:border-accent focus:outline-none"
               >
                 {workspaces.map((ws) => (
                   <option key={ws.workspace_id} value={ws.workspace_id}>
@@ -885,29 +1061,45 @@ export default function HomePage() {
                 ))}
               </select>
               {activeWorkspaceId && (
-                <button
+                <motion.button
                   type="button"
+                  whileTap={buttonTap}
                   onClick={() => {
                     setDeleteError(null);
                     setDeleteConfirmOpen(true);
                   }}
                   title="Delete active workspace"
                   aria-label="Delete active workspace"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-zinc-700 bg-zinc-950 text-zinc-400 transition hover:border-rose-600/60 hover:bg-rose-950/50 hover:text-rose-300"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-border-subtle bg-subtle text-muted transition hover:border-rose-border hover:bg-rose-soft hover:text-rose-text"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                </motion.button>
               )}
             </div>
           )}
 
+          {graph && graph.source_mode === "syllabus" && (
+            <span className="hidden rounded-full border border-border-subtle bg-subtle px-2.5 py-1 text-[11px] font-medium text-secondary xl:inline-flex">
+              From Syllabus · AI Study Guide
+            </span>
+          )}
+
+          {graph && (graph.reference_filename || graph.reference_style_summary) && (
+            <span
+              title={graph.reference_style_summary ?? undefined}
+              className="hidden max-w-[220px] truncate rounded-full border border-border-subtle bg-subtle px-2.5 py-1 text-[11px] font-medium text-muted xl:inline-flex"
+            >
+              Exam Style: {graph.reference_filename || "Custom Focus"}
+            </span>
+          )}
+
           {graph && (
-            <div className="hidden items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-1.5 text-xs md:flex">
-              <span className="text-zinc-400">Mastery:</span>
-              <span className="font-mono font-semibold text-emerald-300">
+            <div className="hidden items-center gap-2 rounded-xl border border-border-subtle bg-subtle px-3 py-1.5 text-xs md:flex">
+              <span className="text-muted">Mastery:</span>
+              <span className="font-mono font-semibold text-mastered-text">
                 {masteryStats.masteredCount}/{masteryStats.total}
               </span>
-              <span className="text-zinc-500">({masteryStats.pct}%)</span>
+              <span className="text-muted">({masteryStats.pct}%)</span>
             </div>
           )}
         </div>
@@ -915,34 +1107,50 @@ export default function HomePage() {
         <div className="flex flex-wrap items-center gap-2">
           <div
             title={currentUser.email}
-            className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-1.5 text-xs text-zinc-200"
+            className="flex items-center gap-1.5 rounded-xl border border-border-subtle bg-subtle px-3 py-1.5 text-xs text-secondary"
           >
-            <UserIcon className="h-3.5 w-3.5 text-sky-400" />
+            <UserIcon className="h-3.5 w-3.5 text-accent-text" />
             <span className="max-w-[140px] truncate">{currentUser.full_name}</span>
           </div>
 
-          <button
+          <motion.button
             type="button"
+            whileTap={buttonTap}
+            onClick={() => setAccountOpen(true)}
+            aria-label="Account settings"
+            className="flex items-center gap-1.5 rounded-xl border border-border-subtle bg-surface px-3 py-1.5 text-xs text-secondary transition hover:border-border-strong hover:bg-hover hover:text-primary"
+          >
+            <UserCog className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Account</span>
+          </motion.button>
+
+          <ThemeToggle />
+
+          <motion.button
+            type="button"
+            whileTap={buttonTap}
             onClick={handleSignOut}
-            className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-100"
+            className="flex items-center gap-1.5 rounded-xl border border-border-subtle bg-surface px-3 py-1.5 text-xs text-muted transition hover:border-border-strong hover:bg-hover hover:text-primary"
           >
             <LogOut className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Sign Out</span>
-          </button>
+          </motion.button>
 
           {graph && (
             <>
-              <button
+              <motion.button
                 type="button"
+                whileTap={buttonTap}
                 onClick={() => setSettingsOpen(true)}
-                className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+                className="flex items-center gap-1.5 rounded-xl border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium text-secondary transition hover:border-border-strong hover:bg-hover hover:text-primary"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
-                BKT Settings
-              </button>
+                Settings
+              </motion.button>
 
-              <button
+              <motion.button
                 type="button"
+                whileTap={buttonTap}
                 onClick={() => {
                   if (nextResponse !== null || loadingNextQuestion) {
                     switchViewMode("focus");
@@ -950,71 +1158,89 @@ export default function HomePage() {
                     void requestDiagnosticQuestion({ targetViewMode: "focus" });
                   }
                 }}
-                className="flex items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400"
+                className="flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-fg transition hover:bg-accent-hover"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                Adaptive Diagnostic
-              </button>
+                Start Quiz
+              </motion.button>
             </>
           )}
 
-          <button
+          <motion.button
             type="button"
+            whileTap={buttonTap}
             onClick={() => setUploadOpen(true)}
-            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white"
+            className="flex items-center gap-1.5 rounded-xl border border-border-strong bg-surface px-3.5 py-1.5 text-xs font-medium text-primary transition hover:bg-hover"
           >
-            <FileUp className="h-3.5 w-3.5" />
+            <FileUp className="h-3.5 w-3.5 text-accent-text" />
             Upload Syllabus
-          </button>
+          </motion.button>
         </div>
       </header>
 
       {/* Notification / Error Strip */}
-      {(globalError || statusNotice) && (
-        <div className="shrink-0 border-b border-zinc-800 px-5 py-2 text-xs">
-          {globalError ? (
-            <div
-              role="alert"
-              className="flex items-center justify-between text-rose-300"
-            >
-              <span>{globalError}</span>
-              <button
-                type="button"
-                onClick={() => setGlobalError(null)}
-                className="underline hover:text-rose-200"
+      <AnimatePresence>
+        {(globalError || statusNotice) && (
+          <motion.div
+            initial={{ opacity: 0, y: -6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.18, ease: EASE_OUT }}
+            className={`shrink-0 border-b border-border-subtle px-5 py-2 text-xs ${
+              globalError ? "bg-rose-soft" : "bg-accent-soft"
+            }`}
+          >
+            {globalError ? (
+              <div
+                role="alert"
+                className="flex items-center justify-between text-rose-text"
               >
-                Dismiss
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center justify-between text-sky-300">
-              <span>{statusNotice}</span>
-              <button
-                type="button"
-                onClick={() => setStatusNotice(null)}
-                className="underline hover:text-sky-200"
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+                <span>{globalError}</span>
+                <button
+                  type="button"
+                  onClick={() => setGlobalError(null)}
+                  className="font-medium underline hover:opacity-80"
+                >
+                  Dismiss
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between text-accent-text">
+                <span>{statusNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setStatusNotice(null)}
+                  className="font-medium underline hover:opacity-80"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* View Mode Switcher Bar */}
       {graph && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-900/60 px-5 py-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-surface/75 px-5 py-2 backdrop-blur-sm">
           <div
             role="tablist"
             aria-label="Workspace view mode"
-            className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 p-1 text-xs"
+            className="flex flex-wrap items-center gap-1 rounded-xl border border-border-subtle bg-subtle p-1 text-xs"
           >
             {(
               [
                 { id: "graph", label: "Graph View", Icon: Network },
                 { id: "split", label: "Split View", Icon: Columns2 },
                 { id: "focus", label: "Focus Study", Icon: BookOpenText },
-              ] as const
+                ...(graph.reference_filename
+                  ? ([{ id: "past_paper", label: "Past Paper", Icon: FileText }] as const)
+                  : []),
+              ] as ReadonlyArray<{
+                id: WorkspaceViewMode;
+                label: string;
+                Icon: typeof Network;
+              }>
             ).map(({ id, label, Icon }) => {
               const active = viewMode === id;
               return (
@@ -1034,20 +1260,28 @@ export default function HomePage() {
                       switchViewMode(id);
                     }
                   }}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                  className={`relative flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
                     active
-                      ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40"
-                      : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                      ? "text-accent-text"
+                      : "text-muted hover:text-primary"
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
-                  {label}
+                  {active && (
+                    <motion.span
+                      layoutId="workspace-view-pill"
+                      transition={SPRING_SNAPPY}
+                      aria-hidden="true"
+                      className="absolute inset-0 z-0 rounded-lg bg-surface ring-1 ring-accent-border shadow-xs"
+                    />
+                  )}
+                  <Icon className="relative z-10 h-3.5 w-3.5" />
+                  <span className="relative z-10">{label}</span>
                 </button>
               );
             })}
           </div>
 
-          <div className="flex min-w-0 items-center gap-2 text-xs text-zinc-400">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted">
             {lockedNode ? (
               <button
                 type="button"
@@ -1056,42 +1290,42 @@ export default function HomePage() {
                     switchViewMode("focus");
                   }
                 }}
-                className="flex min-w-0 items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-950/35 px-2.5 py-1 text-sky-200 transition hover:bg-sky-950/55"
+                className="flex min-w-0 items-center gap-1.5 rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-accent-text transition hover:opacity-90"
                 title={
                   viewMode === "graph"
                     ? "Resume locked topic in Focus Study"
                     : "Current locked topic"
                 }
               >
-                <Lock className="h-3 w-3 shrink-0 text-sky-400" />
+                <Lock className="h-3 w-3 shrink-0" />
                 <span className="max-w-[220px] truncate font-medium">
                   {lockedNode.name}
                 </span>
                 {viewMode === "graph" && nextResponse && (
-                  <span className="shrink-0 text-[11px] text-sky-300/80">
-                    · Resume
-                  </span>
+                  <span className="shrink-0 text-[11px] opacity-80">· Resume</span>
                 )}
               </button>
             ) : nextResponse?.question && viewMode === "graph" ? (
               <button
                 type="button"
                 onClick={() => switchViewMode("focus")}
-                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-zinc-200 transition hover:border-sky-500/40 hover:text-sky-100"
+                className="flex items-center gap-1.5 rounded-lg border border-border-subtle bg-subtle px-2.5 py-1 text-secondary transition hover:border-accent-border hover:text-primary"
               >
-                <Sparkles className="h-3 w-3 text-sky-400" />
+                <Sparkles className="h-3 w-3 text-accent-text" />
                 <span className="max-w-[220px] truncate">
                   Active: {nextResponse.question.concept_name}
                 </span>
-                <span className="shrink-0 text-[11px] text-sky-300">· Resume</span>
+                <span className="shrink-0 text-[11px] text-accent-text">· Resume</span>
               </button>
             ) : (
               <span className="hidden sm:inline">
-                {viewMode === "focus"
-                  ? "Full-width Notes + Practice for distraction-free study"
-                  : viewMode === "split"
-                    ? "Concept graph & practice side by side"
-                    : "Click any concept node to inspect or practice"}
+                {viewMode === "past_paper"
+                  ? "Exact questions & step-by-step solutions from your reference paper"
+                  : viewMode === "focus"
+                    ? "Full-width Notes + Practice for distraction-free study"
+                    : viewMode === "split"
+                      ? "Concept graph & practice side by side"
+                      : "Click any concept node to inspect or practice"}
               </span>
             )}
           </div>
@@ -1099,29 +1333,44 @@ export default function HomePage() {
       )}
 
       {/* Main Workspace */}
-      <main className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-        {/* Concept Graph Area — unmounted in Focus Study so React Flow never collapses to 0x0 */}
-        {(viewMode !== "focus" || !graph || loadingWorkspaces || loadingGraph) && (
+      <main className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas lg:flex-row">
+        {/* Focus-mode dimmed/paused ambient OrbitalCore watermark when graph or study view is active */}
+        {graph && !loadingWorkspaces && !loadingGraph && (
+          <div className="pointer-events-none absolute bottom-5 right-5 z-0 hidden lg:block">
+            <OrbitalCore size="sm" paused />
+          </div>
+        )}
+
+        {/* Concept Graph Area — unmounted in Focus Study & Past Paper so React Flow never collapses to 0x0 */}
+        {((viewMode !== "focus" && viewMode !== "past_paper") ||
+          !graph ||
+          isWorkspaceSyncing ||
+          loadingWorkspaces ||
+          loadingGraph) && (
           <div
             className={
               viewMode === "split" && graph && !loadingWorkspaces && !loadingGraph
-                ? "relative h-[42%] min-h-[220px] min-w-0 shrink-0 overflow-hidden lg:h-full lg:flex-1"
-                : "relative min-h-0 min-w-0 flex-1 overflow-hidden"
+                ? "relative z-10 h-[42%] min-h-[220px] min-w-0 shrink-0 overflow-hidden lg:h-full lg:flex-1"
+                : "relative z-10 h-full min-h-[320px] w-full min-w-0 flex-1 overflow-hidden"
             }
           >
             {loadingWorkspaces || loadingGraph ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 text-zinc-400">
-                <Loader2 className="h-7 w-7 animate-spin text-sky-400" />
-                <p className="text-sm">Loading concept graph from PostgreSQL...</p>
+              <GraphCanvasSkeleton label="Mapping your topics..." />
+            ) : isWorkspaceSyncing ? (
+              <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
+                <Loader2 className="h-6 w-6 animate-spin text-accent-text" />
+                <p className="text-sm font-medium text-secondary">
+                  Loading your topic map...
+                </p>
               </div>
             ) : graph ? (
               <ConceptGraphCanvas
+                key={`${graph.workspace_id}:${graph.nodes.length > 0 ? "ready" : "empty"}:${canvasMountVersion}`}
                 graph={graph}
                 masteryByNodeId={masteryByNodeId}
                 rootGapTrace={rootGapTrace}
                 selectedNodeId={selectedNodeId}
                 direction={direction}
-                fitViewTrigger={`${viewMode}-${fitViewTick}`}
                 onDirectionChange={setDirection}
                 onSelectNode={(nodeId) => {
                   setSelectedNodeId(nodeId);
@@ -1134,55 +1383,76 @@ export default function HomePage() {
                 onClearRootGapTrace={() => setRootGapTrace([])}
               />
             ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-5 px-6 text-center">
-                <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 text-sky-400">
-                  <Network className="h-7 w-7" />
-                </div>
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.32, ease: EASE_OUT }}
+                className="flex h-full flex-col items-center justify-center gap-6 px-6 text-center"
+                style={{
+                  backgroundImage: "radial-gradient(var(--canvas-dot) 1px, transparent 1px)",
+                  backgroundSize: "24px 24px",
+                }}
+              >
+                <OrbitalCore size="lg" />
                 <div className="max-w-md space-y-2">
-                  <h2 className="text-xl font-semibold text-zinc-100">
-                    No Concept Workspaces Yet
+                  <h2 className="text-xl font-semibold text-primary">
+                    No Courses Yet
                   </h2>
-                  <p className="text-sm text-zinc-400">
-                    Upload any course syllabus PDF to extract a prerequisite concept DAG,
-                    track Bayesian Knowledge Tracing mastery, and diagnose root knowledge
-                    gaps.
+                  <p className="text-sm text-muted">
+                    Upload your syllabus or notes PDF to get a visual topic map,
+                    simplified notes, and practice questions.
                   </p>
                 </div>
-                <button
+                <motion.button
                   type="button"
+                  whileTap={buttonTap}
+                  whileHover={{ y: -1 }}
                   onClick={() => setUploadOpen(true)}
-                  className="flex items-center gap-2 rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400"
+                  className="flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-accent-fg shadow-sm transition hover:bg-accent-hover"
                 >
                   <FileUp className="h-4 w-4" />
                   Upload Syllabus PDF
-                </button>
-              </div>
+                </motion.button>
+              </motion.div>
             )}
           </div>
+        )}
+
+        {/* Past Paper Solutions View */}
+        {graph && viewMode === "past_paper" && graph.reference_filename && (
+          <PastPaperView
+            workspaceId={graph.workspace_id}
+            referenceFilename={graph.reference_filename}
+            onBackToGraph={() => switchViewMode("graph")}
+            onUnauthorized={handleUnauthorized}
+          />
         )}
 
         {/* Diagnostic Panel — kept mounted while diagnosticOpen so draft answers, locked_node_id, and current question stay preserved across view switches */}
         {graph && diagnosticOpen && (
           <div
             className={
-              viewMode === "graph"
+              viewMode === "graph" || viewMode === "past_paper"
                 ? "hidden"
                 : viewMode === "focus"
-                  ? "flex min-h-0 min-w-0 flex-1 overflow-hidden"
-                  : "flex min-h-0 min-w-0 flex-1 overflow-hidden lg:h-full lg:w-[46%] lg:min-w-[380px] lg:max-w-[580px] lg:flex-none"
+                  ? "relative z-10 flex min-h-0 min-w-0 flex-1 overflow-hidden"
+                  : "relative z-10 flex min-h-0 min-w-0 flex-1 overflow-hidden lg:h-full lg:w-[46%] lg:min-w-[380px] lg:max-w-[580px] lg:flex-none"
             }
           >
             <DiagnosticPanel
               isOpen={diagnosticOpen}
-              viewMode={viewMode}
+              viewMode={viewMode === "past_paper" ? "graph" : viewMode}
               workspaceIngestStatus={graph.ingest_status}
               loadingNext={loadingNextQuestion}
               submitting={submittingAnswer}
               generatingFormat={generatingFormat}
+              generatingMore={generatingMore}
               generatingNotes={Boolean(
                 activeDiagnosticNode &&
                   prioritizingNodeIds.includes(activeDiagnosticNode.id)
               )}
+              referenceFilename={graph.reference_filename}
+              referenceStyleSummary={graph.reference_style_summary}
               error={diagnosticError}
               questionType={questionType}
               activeNode={activeDiagnosticNode}
@@ -1241,6 +1511,7 @@ export default function HomePage() {
                 })
               }
               onGenerateFormat={(nodeId, fmt) => void handleGenerateFormat(nodeId, fmt)}
+              onGenerateMore={(nodeId, fmt) => void handleGenerateMore(nodeId, fmt)}
               onGenerateNotes={(nodeId) => void handlePrioritizeNode(nodeId, true)}
               onRetryPack={(nodeId) => void handleRetryNodePack(nodeId)}
               onPollRemediation={silentPollRemediation}
@@ -1262,7 +1533,7 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Node Detail Drawer — shown in Graph View when a node is selected */}
+        {/* Node Detail Drawer — solid opaque shell stays mounted across node switches with zero opacity animation */}
         {graph && viewMode === "graph" && selectedNode && (
           <NodeDetailDrawer
             node={selectedNode}
@@ -1296,10 +1567,20 @@ export default function HomePage() {
       </main>
 
       {/* Modals */}
+      <AccountSettingsModal
+        isOpen={accountOpen}
+        user={currentUser}
+        workspaceCount={workspaces.length}
+        onClose={() => setAccountOpen(false)}
+        onDeleted={handleAccountDeleted}
+        onUnauthorized={handleUnauthorized}
+      />
+
       <UploadSyllabusModal
         isOpen={uploadOpen}
         onClose={() => setUploadOpen(false)}
         onSuccess={handleUploadSuccess}
+        onOpenWorkspace={handleOpenUploadedWorkspace}
       />
 
       {graph && (

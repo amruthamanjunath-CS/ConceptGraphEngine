@@ -61,3 +61,16 @@ class AuthTokenResponse(BaseModel):
     token_type: Literal["bearer"] = "bearer"
     expires_in: int
     user: UserPublic
+
+
+class DeleteAccountRequest(BaseModel):
+    """Request payload for DELETE /api/auth/me requiring current password confirmation."""
+
+    password: str = Field(min_length=1, max_length=128)
+
+
+class DeleteAccountResponse(BaseModel):
+    """Response returned by DELETE /api/auth/me."""
+
+    deleted: bool = True
+    deleted_workspace_count: int = 0

@@ -1,15 +1,27 @@
 """FastAPI routes for user registration, login, and session profile."""
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_user
 from app.core.config import Settings, get_settings
 from app.core.database import get_db_session
 from app.core.security import create_access_token, hash_password, verify_password
+from app.models.concept_node import ConceptNode
+from app.models.diagnostic_question import DiagnosticQuestion
 from app.models.user import User
-from app.schemas.auth import AuthTokenResponse, LoginRequest, RegisterRequest, UserPublic
+from app.models.user_mastery import UserMastery
+from app.models.workspace import Workspace
+from app.schemas.auth import (
+    AuthTokenResponse,
+    DeleteAccountRequest,
+    DeleteAccountResponse,
+    LoginRequest,
+    RegisterRequest,
+    UserPublic,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -79,3 +91,55 @@ async def read_current_user(
 ) -> UserPublic:
     """Return the authenticated user's profile."""
     return UserPublic.model_validate(current_user)
+
+
+@router.delete("/me", response_model=DeleteAccountResponse)
+async def delete_current_user(
+    payload: DeleteAccountRequest,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> DeleteAccountResponse:
+    """Permanently delete the authenticated user and cascade-delete all owned workspaces."""
+    if not verify_password(payload.password, current_user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Incorrect password. Account was not deleted.",
+        )
+
+    from app.services.study_pack import cancel_workspace_pack_queue
+
+    ws_stmt = (
+        select(Workspace)
+        .where(Workspace.owner_id == current_user.id)
+        .options(
+            selectinload(Workspace.bkt_settings_row),
+            selectinload(Workspace.concept_nodes).selectinload(ConceptNode.source_chunks),
+            selectinload(Workspace.prerequisite_edges),
+            selectinload(Workspace.mastery_records),
+            selectinload(Workspace.diagnostic_questions),
+            selectinload(Workspace.source_chunks),
+        )
+    )
+    owned_workspaces = (await session.execute(ws_stmt)).scalars().all()
+
+    for ws in owned_workspaces:
+        cancel_workspace_pack_queue(ws.id)
+        for node in ws.concept_nodes:
+            node.source_chunks.clear()
+        await session.delete(ws)
+
+    await session.flush()
+
+    user_id_str = str(current_user.id)
+    await session.execute(delete(UserMastery).where(UserMastery.user_id == user_id_str))
+    await session.execute(
+        delete(DiagnosticQuestion).where(DiagnosticQuestion.user_id == user_id_str)
+    )
+
+    await session.delete(current_user)
+    await session.commit()
+
+    return DeleteAccountResponse(
+        deleted=True,
+        deleted_workspace_count=len(owned_workspaces),
+    )

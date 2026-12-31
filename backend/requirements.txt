@@ -1,0 +1,15 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+sqlalchemy[asyncio]>=2.0.36
+asyncpg>=0.30.0
+greenlet>=3.1.0
+alembic>=1.14.0
+pydantic[email]>=2.10.0
+pydantic-settings>=2.7.0
+pwdlib[argon2]>=0.2.1
+PyJWT>=2.10.0
+pymupdf>=1.25.0
+networkx>=3.4
+google-genai>=3.8.0
+httpx>=0.28.0
+python-multipart>=0.0.18

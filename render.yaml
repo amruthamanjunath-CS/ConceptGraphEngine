@@ -1,0 +1,29 @@
+# Render Blueprint for Concept Graph Engine Backend (Free Tier)
+# All secrets and deployment-specific values use sync: false so nothing is hardcoded.
+services:
+  - type: web
+    name: concept-graph-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: bash start.sh
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
+      - key: LLM_PROVIDER
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: API_HOST
+        sync: false
+      - key: API_PORT
+        sync: false

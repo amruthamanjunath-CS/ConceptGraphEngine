@@ -1,11 +1,26 @@
 """Pydantic v2 schemas for workspace configuration and ingestion responses."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import Settings
+
+WorkspaceSourceMode = Literal["notes", "syllabus"]
+
+
+class ReferencePaperStylePayload(BaseModel):
+    """Structured LLM output distilling exam style from an optional reference/PYQ paper."""
+
+    exam_style_overview: str = Field(min_length=1)
+    phrasing_patterns: list[str] = Field(default_factory=list)
+    mark_distribution: str = Field(default="")
+    difficulty_level: str = Field(default="")
+    question_balance: str = Field(default="")
+    emphasized_topics: list[str] = Field(default_factory=list)
+    distilled_summary: str = Field(min_length=1)
 
 
 class WorkspaceBKTSettings(BaseModel):
@@ -74,6 +89,9 @@ class WorkspaceIngestResponse(BaseModel):
     ingest_status: str = "completed"
     ingest_progress: int = 100
     ingest_stage: str | None = None
+    source_mode: WorkspaceSourceMode = "notes"
+    reference_filename: str | None = None
+    reference_style_summary: str | None = None
     enabled_question_types: list[str] = Field(default_factory=list)
     node_count: int = 0
     edge_count: int = 0
@@ -103,6 +121,9 @@ class WorkspaceIngestStatusResponse(BaseModel):
     ingest_progress: int
     ingest_stage: str | None = None
     ingest_error: str | None = None
+    source_mode: WorkspaceSourceMode = "notes"
+    reference_filename: str | None = None
+    reference_style_summary: str | None = None
     enabled_question_types: list[str] = Field(default_factory=list)
     node_count: int = 0
     edge_count: int = 0
@@ -123,6 +144,9 @@ class WorkspaceSummary(BaseModel):
     is_public: bool = False
     ingest_status: str = "completed"
     ingest_progress: int = 100
+    source_mode: WorkspaceSourceMode = "notes"
+    reference_filename: str | None = None
+    reference_style_summary: str | None = None
     enabled_question_types: list[str] = Field(default_factory=list)
     node_count: int
     edge_count: int
@@ -142,6 +166,7 @@ class PublicWorkspaceSummary(BaseModel):
 
     workspace_id: UUID
     title: str
+    source_mode: WorkspaceSourceMode = "notes"
     node_count: int
     edge_count: int
     cached_question_count: int = 0

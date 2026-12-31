@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from app.models.concept_node import ConceptNode
     from app.models.diagnostic_question import DiagnosticQuestion
     from app.models.prerequisite_edge import PrerequisiteEdge
+    from app.models.reference_paper_question import ReferencePaperQuestion
     from app.models.source_chunk import SourceChunk
     from app.models.user import User
     from app.models.user_mastery import UserMastery
@@ -26,7 +27,7 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     owner_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
-        ForeignKey("users.id", ondelete="SET NULL"),
+        ForeignKey("users.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
     )
@@ -47,6 +48,20 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     ingest_stage: Mapped[str | None] = mapped_column(String(128), nullable=True)
     ingest_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="notes",
+        server_default="notes",
+    )
+    reference_filename: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+    reference_style_summary: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
     enabled_question_types: Mapped[list[str]] = mapped_column(
         JSON().with_variant(JSONB(), "postgresql"),
         nullable=False,
@@ -88,6 +103,10 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     source_chunks: Mapped[list["SourceChunk"]] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+    )
+    reference_paper_questions: Mapped[list["ReferencePaperQuestion"]] = relationship(
         back_populates="workspace",
         cascade="all, delete-orphan",
     )

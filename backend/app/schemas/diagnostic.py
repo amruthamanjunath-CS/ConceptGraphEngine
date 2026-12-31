@@ -125,6 +125,27 @@ class NodeGenerateFormatResponse(BaseModel):
     total_count_for_format: int
 
 
+class NodeGenerateMoreRequest(BaseModel):
+    """Request payload for POST /api/workspaces/{id}/nodes/{node_id}/generate-more."""
+
+    question_type: QuestionType
+    count: int = Field(default=3, ge=1)
+    focus_hint: str | None = None
+
+
+class NodeGenerateMoreResponse(BaseModel):
+    """Response from POST /api/workspaces/{id}/nodes/{node_id}/generate-more."""
+
+    workspace_id: UUID
+    node_id: UUID
+    question_type: QuestionType
+    generated_count: int
+    total_count_for_format: int
+    total_node_questions: int = 0
+    skipped_duplicates: int = 0
+    questions: list["DiagnosticQuestionPublic"] = Field(default_factory=list)
+
+
 class DiagnosticNextRequest(BaseModel):
     """Request payload for selecting and returning the next diagnostic question."""
 

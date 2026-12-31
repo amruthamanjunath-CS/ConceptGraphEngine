@@ -12,6 +12,7 @@ import {
   useReactFlow,
   type NodeTypes,
 } from "@xyflow/react";
+import { motion } from "framer-motion";
 import { ArrowDownUp, ArrowLeftRight, Maximize2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type {
@@ -20,11 +21,17 @@ import type {
   WorkspaceGraphResponse,
 } from "@/lib/api";
 import {
-  buildLayoutedGraph,
+  buildFlowEdges,
+  buildFlowNodes,
+  computeGraphPositions,
   type ConceptFlowNode,
+  type EdgeMarkerSet,
   type LayoutDirection,
 } from "@/lib/graphLayout";
+import { buttonTap } from "@/lib/motion";
 import { ConceptNodeCard } from "./ConceptNodeCard";
+import { ConstellationBackground } from "./ConstellationBackground";
+import { useTheme } from "./ThemeProvider";
 
 const nodeTypes: NodeTypes = {
   conceptNode: ConceptNodeCard,
@@ -36,7 +43,6 @@ interface ConceptGraphCanvasProps {
   rootGapTrace: RootGapStep[];
   selectedNodeId: string | null;
   direction: LayoutDirection;
-  fitViewTrigger?: string | number;
   onDirectionChange: (dir: LayoutDirection) => void;
   onSelectNode: (nodeId: string) => void;
   onRetryNodePack?: (nodeId: string) => void;
@@ -49,168 +55,318 @@ function GraphCanvasInner({
   rootGapTrace,
   selectedNodeId,
   direction,
-  fitViewTrigger,
   onDirectionChange,
   onSelectNode,
   onRetryNodePack,
   onClearRootGapTrace,
 }: ConceptGraphCanvasProps) {
+  const { isDark } = useTheme();
   const { fitView } = useReactFlow();
   const containerRef = useRef<HTMLDivElement>(null);
-  const rafOuterRef = useRef<number | null>(null);
-  const rafInnerRef = useRef<number | null>(null);
-  const prevSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const lastFittedWorkspaceIdRef = useRef<string | null>(null);
+  const prevDirectionRef = useRef<LayoutDirection>(direction);
 
-  const { nodes, edges } = useMemo(
+  // 1. Run dagre layout ONLY when graph structure or layout direction changes.
+  const positions = useMemo(
+    () => computeGraphPositions(graph, direction),
+    [graph, direction]
+  );
+
+  // 2. Build nodes driven strictly by graph data, mastery, and selectedNodeId.
+  const nodes = useMemo(
     () =>
-      buildLayoutedGraph({
+      buildFlowNodes({
         graph,
+        positions,
         masteryByNodeId,
         rootGapTrace,
         selectedNodeId,
         direction,
         onRetryPack: onRetryNodePack,
       }),
-    [graph, masteryByNodeId, rootGapTrace, selectedNodeId, direction, onRetryNodePack]
+    [graph, positions, masteryByNodeId, rootGapTrace, selectedNodeId, direction, onRetryNodePack]
   );
 
-  const cancelPendingFit = useCallback(() => {
-    if (rafOuterRef.current !== null) {
-      window.cancelAnimationFrame(rafOuterRef.current);
-      rafOuterRef.current = null;
-    }
-    if (rafInnerRef.current !== null) {
-      window.cancelAnimationFrame(rafInnerRef.current);
-      rafInnerRef.current = null;
-    }
-  }, []);
+  // Unique permanent marker IDs per state & theme — never mutated, never recreated on selection changes.
+  const markerDefs = useMemo<EdgeMarkerSet>(
+    () =>
+      isDark
+        ? {
+            base: "cge-arrow-inactive-dark",
+            active: "cge-arrow-active-dark",
+            trace: "cge-arrow-trace-dark",
+          }
+        : {
+            base: "cge-arrow-inactive-light",
+            active: "cge-arrow-active-light",
+            trace: "cge-arrow-trace-light",
+          },
+    [isDark]
+  );
 
-  const scheduleFitView = useCallback(
+  // 3. Single source of truth for arrow highlighting: selectedNodeId ONLY (non-interactive edges).
+  const edges = useMemo(
+    () =>
+      buildFlowEdges({
+        graph,
+        rootGapTrace,
+        selectedNodeId,
+        isDark,
+        markerDefs,
+      }),
+    [graph, rootGapTrace, selectedNodeId, isDark, markerDefs]
+  );
+
+  const runManualFitView = useCallback(
     (duration = 280) => {
-      cancelPendingFit();
-      rafOuterRef.current = window.requestAnimationFrame(() => {
-        rafOuterRef.current = null;
-        rafInnerRef.current = window.requestAnimationFrame(() => {
-          rafInnerRef.current = null;
-          const el = containerRef.current;
-          if (!el) return;
-          const rect = el.getBoundingClientRect();
-          if (rect.width < 16 || rect.height < 16) return;
-          void fitView({ padding: 0.18, duration });
-        });
+      window.requestAnimationFrame(() => {
+        const el = containerRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 16 || rect.height < 16) return;
+        void fitView({ padding: 0.18, duration });
       });
     },
-    [cancelPendingFit, fitView]
+    [fitView]
   );
 
+  // Only auto-fit on (a) initial load of a different workspaceId
   useEffect(() => {
-    scheduleFitView(280);
-    return cancelPendingFit;
-  }, [graph.workspace_id, direction, fitViewTrigger, scheduleFitView, cancelPendingFit]);
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
+    if (lastFittedWorkspaceIdRef.current === graph.workspace_id) {
       return;
     }
+    lastFittedWorkspaceIdRef.current = graph.workspace_id;
+    runManualFitView(0);
+  }, [graph.workspace_id, runManualFitView]);
 
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      const { width, height } = entry.contentRect;
-      if (width < 16 || height < 16) {
-        prevSizeRef.current = { width: 0, height: 0 };
-        return;
-      }
+  // Only auto-fit on (b) clicking the Vertical / Horizontal layout toggle
+  useEffect(() => {
+    if (prevDirectionRef.current === direction) {
+      return;
+    }
+    prevDirectionRef.current = direction;
+    runManualFitView(300);
+  }, [direction, runManualFitView]);
 
-      const prev = prevSizeRef.current;
-      const wasHidden = prev.width < 16 || prev.height < 16;
-      const resizedMeaningfully =
-        Math.abs(width - prev.width) > 8 || Math.abs(height - prev.height) > 8;
-
-      prevSizeRef.current = { width, height };
-
-      if (wasHidden || resizedMeaningfully) {
-        scheduleFitView(wasHidden ? 240 : 280);
-      }
-    });
-
-    observer.observe(el);
-    return () => {
-      observer.disconnect();
-      cancelPendingFit();
-    };
-  }, [scheduleFitView, cancelPendingFit]);
+  const handleNodeClick = useCallback(
+    (_event: React.MouseEvent, node: ConceptFlowNode) => {
+      onSelectNode(node.id);
+    },
+    [onSelectNode]
+  );
 
   const thresholdPct = Math.round(graph.settings.mastery_threshold * 100);
+  const dotColor = isDark ? "rgba(148, 163, 184, 0.14)" : "rgba(100, 116, 139, 0.18)";
+  const maskColor = isDark ? "rgba(6, 10, 20, 0.78)" : "rgba(230, 238, 248, 0.78)";
 
   return (
-    <div ref={containerRef} className="relative h-full w-full bg-zinc-950">
+    <div
+      ref={containerRef}
+      className="cge-react-flow relative isolate h-full w-full overflow-hidden"
+    >
+      {/* Constellation backdrop strictly scoped inside the Concept Graph panel behind React Flow */}
+      <ConstellationBackground />
+
+      {/* Permanent immutable SVG arrow marker definitions (unique IDs per state & theme) */}
+      <svg
+        aria-hidden="true"
+        width="0"
+        height="0"
+        className="pointer-events-none absolute"
+      >
+        <defs>
+          <marker
+            id="cge-arrow-inactive-dark"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="28"
+            markerHeight="28"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#334155"
+              stroke="#334155"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-inactive-light"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="28"
+            markerHeight="28"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#94A3B8"
+              stroke="#94A3B8"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-active-dark"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="32"
+            markerHeight="32"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#6366F1"
+              stroke="#6366F1"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-active-light"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="32"
+            markerHeight="32"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#4F46E5"
+              stroke="#4F46E5"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-trace-dark"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="36"
+            markerHeight="36"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#F43F5E"
+              stroke="#F43F5E"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-trace-light"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="36"
+            markerHeight="36"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#E11D48"
+              stroke="#E11D48"
+              strokeWidth="1"
+            />
+          </marker>
+        </defs>
+      </svg>
+
       <ReactFlow<ConceptFlowNode>
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
-        onNodeClick={(_event, node) => onSelectNode(node.id)}
-        fitView
+        onNodeClick={handleNodeClick}
         fitViewOptions={{ padding: 0.18 }}
         minZoom={0.25}
         maxZoom={1.75}
         proOptions={{ hideAttribution: true }}
         nodesDraggable={false}
         nodesConnectable={false}
-        elementsSelectable
-        className="bg-zinc-950"
+        edgesFocusable={false}
+        elementsSelectable={false}
+        style={{ background: "transparent" }}
+        className="relative z-10 bg-transparent"
       >
-        <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="#27272a" />
-        <Controls
-          showInteractive={false}
-          className="!border-zinc-800 !bg-zinc-900/90 !text-zinc-200 [&>button]:!border-zinc-800 [&>button]:!bg-zinc-900 [&>button]:!fill-zinc-200 hover:[&>button]:!bg-zinc-800"
+        <Background
+          variant={BackgroundVariant.Dots}
+          gap={22}
+          size={1.1}
+          color={dotColor}
+          bgColor="transparent"
         />
+        <Controls showInteractive={false} />
         <MiniMap
           pannable
           zoomable
           nodeColor={(node) => {
             const data = node.data as ConceptFlowNode["data"] | undefined;
-            if (!data) return "#3f3f46";
-            if (data.isRootGap) return "#f43f5e";
-            if (data.status === "mastered") return "#10b981";
-            if (data.status === "in_progress") return "#f59e0b";
-            return "#52525b";
+            if (!data) return isDark ? "#334155" : "#94A3B8";
+            if (data.isRootGap) return isDark ? "#F43F5E" : "#E11D48";
+            if (data.status === "mastered") return "#10B981";
+            if (data.status === "in_progress") return isDark ? "#F59E0B" : "#D97706";
+            return isDark ? "#334155" : "#CBD5E1";
           }}
-          maskColor="rgba(9, 9, 11, 0.78)"
-          className="!rounded-lg !border !border-zinc-800 !bg-zinc-900/90"
+          maskColor={maskColor}
         />
       </ReactFlow>
 
       {/* Top-left Legend & Layout Controls */}
-      <div className="pointer-events-none absolute left-4 top-4 flex flex-wrap items-center gap-2">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-3 rounded-xl border border-zinc-800/90 bg-zinc-900/90 px-3.5 py-2 text-xs text-zinc-300 shadow-lg backdrop-blur">
+      <div className="pointer-events-none absolute left-4 top-4 z-20 flex flex-wrap items-center gap-2">
+        <div
+          className="pointer-events-auto flex flex-wrap items-center gap-3 rounded-xl border border-border-subtle bg-surface/90 px-3.5 py-2 text-xs text-secondary"
+          style={{ boxShadow: "var(--shadow-card)" }}
+        >
           <span className="flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-emerald-400" />
+            <span className="h-2.5 w-2.5 rounded-full bg-mastered-bar" />
             Mastered (&ge; {thresholdPct}%)
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-amber-400" />
+            <span className="h-2.5 w-2.5 rounded-full bg-amber-bar" />
             In Progress
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-zinc-500" />
-            Unmastered
+            <span className="h-2.5 w-2.5 rounded-full bg-border-strong" />
+            Not Started
           </span>
           {rootGapTrace.length > 0 && (
-            <span className="flex items-center gap-1.5 text-rose-300">
-              <span className="h-2.5 w-2.5 rounded-full bg-rose-500" />
-              Root-Gap Trace
+            <span className="flex items-center gap-1.5 font-medium text-rose-text">
+              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-bar" />
+              Review Path
             </span>
           )}
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-zinc-800/90 bg-zinc-900/90 p-1 shadow-lg backdrop-blur">
-          <button
+        <div
+          className="pointer-events-auto flex items-center gap-1 rounded-xl border border-border-subtle bg-surface/90 p-1"
+          style={{ boxShadow: "var(--shadow-card)" }}
+        >
+          <motion.button
             type="button"
+            whileTap={buttonTap}
             onClick={() => onDirectionChange(direction === "TB" ? "LR" : "TB")}
-            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
-            title="Toggle DAG layout direction"
+            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-secondary transition hover:bg-hover hover:text-primary"
+            title="Toggle layout direction"
           >
             {direction === "TB" ? (
               <>
@@ -223,27 +379,32 @@ function GraphCanvasInner({
                 Horizontal
               </>
             )}
-          </button>
-          <button
+          </motion.button>
+          <motion.button
             type="button"
-            onClick={() => void fitView({ padding: 0.18, duration: 280 })}
-            className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800"
+            whileTap={buttonTap}
+            onClick={() => runManualFitView(280)}
+            className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-secondary transition hover:bg-hover hover:text-primary"
             title="Fit graph to screen"
           >
             <Maximize2 className="h-3.5 w-3.5" />
             Fit
-          </button>
+          </motion.button>
         </div>
 
         {rootGapTrace.length > 0 && (
-          <button
+          <motion.button
             type="button"
+            initial={{ opacity: 0, scale: 0.94 }}
+            animate={{ opacity: 1, scale: 1 }}
+            whileTap={buttonTap}
             onClick={onClearRootGapTrace}
-            className="pointer-events-auto flex items-center gap-1.5 rounded-xl border border-rose-500/50 bg-rose-950/85 px-3 py-2 text-xs font-medium text-rose-200 shadow-lg backdrop-blur transition hover:bg-rose-900/80"
+            className="pointer-events-auto flex items-center gap-1.5 rounded-xl border border-rose-border bg-rose-soft px-3 py-2 text-xs font-medium text-rose-text transition hover:opacity-90"
+            style={{ boxShadow: "var(--shadow-card)" }}
           >
             <X className="h-3.5 w-3.5" />
-            Clear Root-Gap Trace
-          </button>
+            Clear Review Path
+          </motion.button>
         )}
       </div>
     </div>
