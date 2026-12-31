@@ -191,7 +191,7 @@ export function ConstellationBackground({
       </div>
 
       {/* Enlarged OrbitalCore signature ring echo (outer solid ring + satellite dot + tilted dashed/solid ellipses, subtle low opacity, no floating icons) */}
-      <div className="absolute inset-0 flex items-center justify-center opacity-[0.11] dark:opacity-[0.12]">
+      <div className="absolute inset-0 flex items-center justify-center opacity-[0.05] dark:opacity-[0.045]">
         <div className="relative h-[min(86vmin,920px)] w-[min(86vmin,920px)] shrink-0">
           {/* Outer slowly revolving solid circular ring + single delicate orbiting star dot (72s CW) */}
           <div

@@ -477,7 +477,7 @@ body {
   --constellation-base: linear-gradient(155deg, #F2F6FC 0%, #ECF2FA 52%, #E6EEF8 100%);
   --constellation-nebula-indigo: radial-gradient(circle, rgba(79, 70, 229, 0.08) 0%, rgba(79, 70, 229, 0.03) 44%, transparent 72%);
   --constellation-nebula-cyan: radial-gradient(circle, rgba(14, 165, 233, 0.065) 0%, rgba(14, 165, 233, 0.025) 45%, transparent 72%);
-  --constellation-arc: rgba(79, 70, 229, 0.09);
+  --constellation-arc: rgba(79, 70, 229, 0.045);
   --node-mastered-border: rgba(5, 150, 105, 0.38);
   --node-mastered-halo: 0 1px 2px rgba(15, 23, 42, 0.04), 0 0 18px rgba(16, 185, 129, 0.14);
   --handle-bg: #64748B;
@@ -489,7 +489,7 @@ body {
   --constellation-base: radial-gradient(ellipse 88% 78% at 50% 42%, #0B1120 0%, #080D1A 56%, #060A14 100%);
   --constellation-nebula-indigo: radial-gradient(circle, rgba(99, 102, 241, 0.16) 0%, rgba(99, 102, 241, 0.055) 42%, transparent 72%);
   --constellation-nebula-cyan: radial-gradient(circle, rgba(56, 189, 248, 0.095) 0%, rgba(56, 189, 248, 0.03) 45%, transparent 72%);
-  --constellation-arc: rgba(148, 163, 184, 0.095);
+  --constellation-arc: rgba(148, 163, 184, 0.04);
   --node-mastered-border: rgba(16, 185, 129, 0.42);
   --node-mastered-halo: 0 0 0 1px rgba(16, 185, 129, 0.14), 0 0 22px rgba(16, 185, 129, 0.16);
   --handle-bg: #94A3B8;
@@ -586,7 +586,7 @@ body {
   will-change: transform;
 }
 
-/* Signature OrbitalCore-matched enlarged rings (60s–90s, very low opacity ~6–10%) */
+/* Signature OrbitalCore-matched enlarged rings (60s–90s, very low opacity ~3–6%) */
 .constellation-orbital-echo-cw {
   animation: constellation-orbit-cw 72s linear infinite;
   transform-origin: center;

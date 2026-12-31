@@ -1,6 +1,6 @@
 "use client";
 
-import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { Handle, Position, useViewportStore, type NodeProps } from "@xyflow/react";
 import { AnimatePresence, motion } from "framer-motion";
 import { RotateCcw } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
@@ -49,6 +49,7 @@ function ConceptNodeCardComponent({ data }: NodeProps<ConceptFlowNode>) {
     onRetryPack,
   } = data;
 
+  const isZoomedOut = useViewportStore((state) => state.transform[2] < 0.72);
   const prevMasteryRef = useRef<number>(pMastery);
   const enteredWorkspaceRef = useRef<string | null>(null);
   const [pulseNonce, setPulseNonce] = useState(0);
@@ -125,6 +126,17 @@ function ConceptNodeCardComponent({ data }: NodeProps<ConceptFlowNode>) {
     !isRootGap &&
     !isOnRootGapTrace;
 
+  const zoomedOutBorderClass =
+    isRootGap || isOnRootGapTrace || isSelected || status === "mastered"
+      ? ""
+      : packStatus === "failed"
+        ? "!border-rose-500/65 dark:!border-rose-500/65"
+        : status === "in_progress"
+          ? "!border-amber-500/65 dark:!border-amber-400/60"
+          : "!border-slate-300 dark:!border-slate-600";
+
+  const minHeightClass = packStatus === "failed" ? "min-h-[148px]" : "min-h-[112px]";
+
   const staggerDelay = Math.min(entranceIndex * 0.03, 0.36);
 
   return (
@@ -157,14 +169,33 @@ function ConceptNodeCardComponent({ data }: NodeProps<ConceptFlowNode>) {
       />
 
       {/* Crisp flat-elevated Linear/Vercel card (physically stationary on hover) */}
-      <div className={`cge-node-card w-[264px] ${stateRingClass}`}>
+      <div
+        className={`cge-node-card flex w-[264px] flex-col justify-center ${minHeightClass} ${stateRingClass} ${
+          isZoomedOut ? zoomedOutBorderClass : ""
+        }`}
+      >
         {leftAccentColor && (
           <span
             aria-hidden="true"
-            className={`absolute bottom-0 left-0 top-0 w-[3px] ${leftAccentColor}`}
+            className={`absolute bottom-0 left-0 top-0 ${
+              isZoomedOut ? "w-[4px]" : "w-[3px]"
+            } ${leftAccentColor}`}
           />
         )}
 
+        {isZoomedOut ? (
+          <div className="flex flex-1 items-center justify-center gap-2.5 px-4 py-3 pl-5">
+            <span
+              aria-hidden="true"
+              className={`h-3 w-3 shrink-0 rounded-full ${
+                packStatus === "failed" ? "bg-[#F43F5E]" : meta.dot
+              } ${isInProgressBeacon ? "cge-beacon-dot" : ""}`}
+            />
+            <h3 className="line-clamp-2 text-center text-[15.5px] font-bold leading-snug tracking-tight text-slate-900 dark:text-slate-50">
+              {concept.name}
+            </h3>
+          </div>
+        ) : (
         <div className="px-3.5 py-3 pl-4">
           {/* Top micro-metadata row */}
           <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -240,6 +271,7 @@ function ConceptNodeCardComponent({ data }: NodeProps<ConceptFlowNode>) {
             </motion.button>
           )}
         </div>
+        )}
       </div>
 
       <Handle

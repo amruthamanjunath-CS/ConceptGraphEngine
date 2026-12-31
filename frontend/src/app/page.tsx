@@ -9,9 +9,12 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Moon,
+  MoreVertical,
   Network,
   SlidersHorizontal,
   Sparkles,
+  Sun,
   Trash2,
   User as UserIcon,
   UserCog,
@@ -31,6 +34,7 @@ import { PastPaperView } from "@/components/PastPaperView";
 import { SettingsModal } from "@/components/SettingsModal";
 import { AuthSkeleton, GraphCanvasSkeleton } from "@/components/Skeleton";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { useTheme } from "@/components/ThemeProvider";
 import { UploadSyllabusModal } from "@/components/UploadSyllabusModal";
 import { buttonTap, EASE_OUT, SPRING_SNAPPY } from "@/lib/motion";
 import {
@@ -74,6 +78,7 @@ type WorkspaceViewMode = DiagnosticViewMode | "past_paper";
 
 export default function HomePage() {
   const router = useRouter();
+  const { isDark, toggleTheme } = useTheme();
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
@@ -97,6 +102,35 @@ export default function HomePage() {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingWorkspace, setDeletingWorkspace] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const mobileMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent | TouchEvent) => {
+      if (
+        mobileMenuRef.current &&
+        !mobileMenuRef.current.contains(event.target as Node)
+      ) {
+        setMobileMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMobileMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("touchstart", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("touchstart", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   // Diagnostic, View Mode & Topic Lock state
   const [viewMode, setViewMode] = useState<WorkspaceViewMode>("graph");
@@ -1022,7 +1056,195 @@ export default function HomePage() {
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-canvas text-primary">
       {/* Top Navigation Bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-header-border bg-header px-5 py-3">
+      <header className="relative z-40 shrink-0 border-b border-header-border bg-header px-3 py-2 md:px-5 md:py-3">
+        {/* Mobile (< md): single tight primary row + popover menu */}
+        <div className="flex items-center gap-2 md:hidden">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-accent-soft text-accent-text">
+            <Network className="h-4 w-4" />
+          </div>
+
+          {workspaces.length > 0 ? (
+            <div className="min-w-0 flex-1">
+              <label htmlFor="workspace-select-mobile" className="sr-only">
+                Active Workspace
+              </label>
+              <select
+                id="workspace-select-mobile"
+                value={activeWorkspaceId ?? ""}
+                onChange={(e) => {
+                  const nextId = e.target.value || null;
+                  clearDiagnosticState();
+                  setActiveWorkspaceId(nextId);
+                  saveActiveWorkspaceId(nextId);
+                }}
+                className="w-full min-w-0 truncate rounded-lg border border-border-strong bg-subtle px-2.5 py-1.5 text-xs font-medium text-primary focus:border-accent focus:outline-none"
+              >
+                {workspaces.map((ws) => (
+                  <option key={ws.workspace_id} value={ws.workspace_id}>
+                    {ws.title} ({ws.node_count})
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <span className="min-w-0 flex-1 truncate text-sm font-semibold tracking-tight text-primary">
+              Concept-Graph
+            </span>
+          )}
+
+          <motion.button
+            type="button"
+            whileTap={buttonTap}
+            onClick={() => setUploadOpen(true)}
+            title="Upload Syllabus"
+            aria-label="Upload Syllabus"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent text-accent-fg transition hover:bg-accent-hover"
+          >
+            <FileUp className="h-4 w-4" />
+          </motion.button>
+
+          <div ref={mobileMenuRef} className="relative shrink-0">
+            <motion.button
+              type="button"
+              whileTap={buttonTap}
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label="More actions"
+              aria-haspopup="menu"
+              aria-expanded={mobileMenuOpen}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-border-subtle bg-surface text-secondary transition hover:border-border-strong hover:bg-hover hover:text-primary"
+            >
+              <MoreVertical className="h-4 w-4" />
+            </motion.button>
+
+            <AnimatePresence>
+              {mobileMenuOpen && (
+                <motion.div
+                  role="menu"
+                  initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -4, scale: 0.97 }}
+                  transition={{ duration: 0.14, ease: EASE_OUT }}
+                  className="absolute right-0 top-full z-50 mt-1.5 w-56 origin-top-right rounded-xl border border-border-strong bg-surface p-1.5"
+                  style={{ boxShadow: "var(--shadow-elevated)" }}
+                >
+                  <div className="mb-1 flex items-center gap-2 border-b border-border-subtle px-2.5 py-2">
+                    <UserIcon className="h-3.5 w-3.5 shrink-0 text-accent-text" />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-primary">
+                        {currentUser.full_name}
+                      </p>
+                      <p className="truncate text-[10px] text-muted">
+                        {currentUser.email}
+                      </p>
+                    </div>
+                  </div>
+
+                  {graph && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMobileMenuOpen(false);
+                          if (nextResponse !== null || loadingNextQuestion) {
+                            switchViewMode("focus");
+                          } else {
+                            void requestDiagnosticQuestion({ targetViewMode: "focus" });
+                          }
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-accent-text transition hover:bg-accent-soft"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                        Start Quiz
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMobileMenuOpen(false);
+                          setSettingsOpen(true);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-secondary transition hover:bg-hover hover:text-primary"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                        Settings
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setAccountOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-secondary transition hover:bg-hover hover:text-primary"
+                  >
+                    <UserCog className="h-3.5 w-3.5 shrink-0" />
+                    Account
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      toggleTheme();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-secondary transition hover:bg-hover hover:text-primary"
+                  >
+                    {isDark ? (
+                      <>
+                        <Sun className="h-3.5 w-3.5 shrink-0 text-amber-sem" />
+                        Light Mode
+                      </>
+                    ) : (
+                      <>
+                        <Moon className="h-3.5 w-3.5 shrink-0 text-accent-text" />
+                        Dark Mode
+                      </>
+                    )}
+                  </button>
+
+                  <div className="my-1 border-t border-border-subtle" />
+
+                  {activeWorkspaceId && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        setDeleteError(null);
+                        setDeleteConfirmOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-rose-text transition hover:bg-rose-soft"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                      Delete Workspace
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      handleSignOut();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-muted transition hover:bg-hover hover:text-primary"
+                  >
+                    <LogOut className="h-3.5 w-3.5 shrink-0" />
+                    Sign Out
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        </div>
+
+        {/* Desktop (md+): preserved unchanged layout */}
+        <div className="hidden flex-wrap items-center justify-between gap-3 md:flex">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-accent-border bg-accent-soft text-accent-text">
@@ -1176,6 +1398,7 @@ export default function HomePage() {
             Upload Syllabus
           </motion.button>
         </div>
+        </div>
       </header>
 
       {/* Notification / Error Strip */}
@@ -1222,26 +1445,27 @@ export default function HomePage() {
 
       {/* View Mode Switcher Bar */}
       {graph && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-surface/75 px-5 py-2 backdrop-blur-sm">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border-subtle bg-surface/75 px-3 py-1.5 backdrop-blur-sm md:flex-wrap md:px-5 md:py-2">
           <div
             role="tablist"
             aria-label="Workspace view mode"
-            className="flex flex-wrap items-center gap-1 rounded-xl border border-border-subtle bg-subtle p-1 text-xs"
+            className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-xl border border-border-subtle bg-subtle p-0.5 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:flex-wrap md:p-1"
           >
             {(
               [
-                { id: "graph", label: "Graph View", Icon: Network },
-                { id: "split", label: "Split View", Icon: Columns2 },
-                { id: "focus", label: "Focus Study", Icon: BookOpenText },
+                { id: "graph", label: "Graph View", shortLabel: "Graph", Icon: Network },
+                { id: "split", label: "Split View", shortLabel: "Split", Icon: Columns2 },
+                { id: "focus", label: "Focus Study", shortLabel: "Focus", Icon: BookOpenText },
                 ...(graph.reference_filename
-                  ? ([{ id: "past_paper", label: "Past Paper", Icon: FileText }] as const)
+                  ? ([{ id: "past_paper", label: "Past Paper", shortLabel: "Past Paper", Icon: FileText }] as const)
                   : []),
               ] as ReadonlyArray<{
                 id: WorkspaceViewMode;
                 label: string;
+                shortLabel: string;
                 Icon: typeof Network;
               }>
-            ).map(({ id, label, Icon }) => {
+            ).map(({ id, label, shortLabel, Icon }) => {
               const active = viewMode === id;
               return (
                 <button
@@ -1260,7 +1484,7 @@ export default function HomePage() {
                       switchViewMode(id);
                     }
                   }}
-                  className={`relative flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+                  className={`relative flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors md:px-3 md:py-1.5 md:text-xs ${
                     active
                       ? "text-accent-text"
                       : "text-muted hover:text-primary"
@@ -1274,14 +1498,15 @@ export default function HomePage() {
                       className="absolute inset-0 z-0 rounded-lg bg-surface ring-1 ring-accent-border shadow-xs"
                     />
                   )}
-                  <Icon className="relative z-10 h-3.5 w-3.5" />
-                  <span className="relative z-10">{label}</span>
+                  <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                  <span className="relative z-10 md:hidden">{shortLabel}</span>
+                  <span className="relative z-10 hidden md:inline">{label}</span>
                 </button>
               );
             })}
           </div>
 
-          <div className="flex min-w-0 items-center gap-2 text-xs text-muted">
+          <div className="hidden min-w-0 items-center gap-2 text-xs text-muted md:flex">
             {lockedNode ? (
               <button
                 type="button"
