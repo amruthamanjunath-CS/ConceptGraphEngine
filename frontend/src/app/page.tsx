@@ -1054,7 +1054,7 @@ export default function HomePage() {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-canvas text-primary">
+    <div className="flex h-[100dvh] max-h-[100dvh] flex-col overflow-hidden bg-canvas text-primary md:h-screen md:max-h-none">
       {/* Top Navigation Bar */}
       <header className="relative z-40 shrink-0 border-b border-header-border bg-header px-3 py-2 md:px-5 md:py-3">
         {/* Mobile (< md): single tight primary row + popover menu */}
@@ -1558,7 +1558,11 @@ export default function HomePage() {
       )}
 
       {/* Main Workspace */}
-      <main className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas lg:flex-row">
+      <main
+        className={`relative isolate flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas lg:flex-row ${
+          graph && viewMode === "graph" && selectedNode ? "z-50 lg:z-auto" : ""
+        }`}
+      >
         {/* Focus-mode dimmed/paused ambient OrbitalCore watermark when graph or study view is active */}
         {graph && !loadingWorkspaces && !loadingGraph && (
           <div className="pointer-events-none absolute bottom-5 right-5 z-0 hidden lg:block">

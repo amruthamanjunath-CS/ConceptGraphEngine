@@ -76,11 +76,18 @@ export function NodeDetailDrawer({
   const barScale = Math.max(0.03, Math.min(1, pMastery));
 
   return (
-    <aside
-      aria-label="Concept details"
-      className="relative z-30 flex h-full w-full max-w-md shrink-0 flex-col border-l border-slate-200 bg-white opacity-100 dark:border-slate-800 dark:bg-[#0F172A]"
-      style={{ boxShadow: "var(--shadow-elevated)" }}
-    >
+    <>
+      {/* Subtle tap-outside backdrop for tablet overlay drawer (hidden on desktop) */}
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="fixed inset-0 z-40 bg-slate-950/35 backdrop-blur-[1px] lg:hidden"
+      />
+      <aside
+        aria-label="Concept details"
+        className="fixed inset-0 z-50 flex h-[100dvh] max-h-[100dvh] w-full flex-col overflow-hidden border-l border-slate-200 bg-white opacity-100 dark:border-slate-800 dark:bg-[#0F172A] md:left-auto md:max-w-md lg:relative lg:inset-auto lg:z-30 lg:h-full lg:max-h-none lg:shrink-0"
+        style={{ boxShadow: "var(--shadow-elevated)" }}
+      >
       {/* Solid opaque header shell — stays mounted across node switches with immediate visibility */}
       <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-200 bg-white px-5 py-4 dark:border-slate-800 dark:bg-[#0F172A]">
         <div className="min-w-0 flex-1">
@@ -135,7 +142,10 @@ export function NodeDetailDrawer({
       </div>
 
       {/* Scrollable body — solid opaque surface, immediately visible content */}
-      <div className="flex-1 overflow-y-auto bg-white px-5 py-5 dark:bg-[#0F172A]">
+      <div
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-white px-5 pt-5 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] dark:bg-[#0F172A] md:pb-6"
+        style={{ WebkitOverflowScrolling: "touch" }}
+      >
         <div className="space-y-6">
           {/* Mastery Progress Card */}
           <section className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-[#111827]">
@@ -315,7 +325,7 @@ export function NodeDetailDrawer({
       </div>
 
       {/* Solid opaque footer with Study & Practice action */}
-      <div className="shrink-0 space-y-2 border-t border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0F172A]">
+      <div className="shrink-0 space-y-2 border-t border-slate-200 bg-white p-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] dark:border-slate-800 dark:bg-[#0F172A] md:pb-4">
         {packStatus === "failed" && (
           <div className="space-y-2 rounded-xl border border-rose-border bg-rose-soft p-3 text-xs text-rose-text">
             <p className="leading-snug">
@@ -355,5 +365,6 @@ export function NodeDetailDrawer({
         </button>
       </div>
     </aside>
+    </>
   );
 }

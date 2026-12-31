@@ -316,19 +316,22 @@ function GraphCanvasInner({
           bgColor="transparent"
         />
         <Controls showInteractive={false} />
-        <MiniMap
-          pannable
-          zoomable
-          nodeColor={(node) => {
-            const data = node.data as ConceptFlowNode["data"] | undefined;
-            if (!data) return isDark ? "#334155" : "#94A3B8";
-            if (data.isRootGap) return isDark ? "#F43F5E" : "#E11D48";
-            if (data.status === "mastered") return "#10B981";
-            if (data.status === "in_progress") return isDark ? "#F59E0B" : "#D97706";
-            return isDark ? "#334155" : "#CBD5E1";
-          }}
-          maskColor={maskColor}
-        />
+        <div className="hidden md:block">
+          <MiniMap
+            pannable
+            zoomable
+            className="hidden md:block"
+            nodeColor={(node) => {
+              const data = node.data as ConceptFlowNode["data"] | undefined;
+              if (!data) return isDark ? "#334155" : "#94A3B8";
+              if (data.isRootGap) return isDark ? "#F43F5E" : "#E11D48";
+              if (data.status === "mastered") return "#10B981";
+              if (data.status === "in_progress") return isDark ? "#F59E0B" : "#D97706";
+              return isDark ? "#334155" : "#CBD5E1";
+            }}
+            maskColor={maskColor}
+          />
+        </div>
       </ReactFlow>
 
       {/* Top-left Legend & Layout Controls */}
