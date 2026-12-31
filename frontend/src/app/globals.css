@@ -256,6 +256,12 @@ body {
   backdrop-filter: blur(8px);
 }
 
+@media (max-width: 767px) {
+  .react-flow__minimap {
+    display: none !important;
+  }
+}
+
 .cge-react-flow .react-flow__edge-text {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }

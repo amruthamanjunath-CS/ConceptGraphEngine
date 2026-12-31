@@ -3,9 +3,31 @@
 import { Handle, Position, useViewportStore, type NodeProps } from "@xyflow/react";
 import { AnimatePresence, motion } from "framer-motion";
 import { RotateCcw } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ConceptFlowNode } from "@/lib/graphLayout";
 import { buttonTap, EASE_OUT } from "@/lib/motion";
+
+const MOBILE_MEDIA_QUERY = "(max-width: 767px)";
+
+function subscribeIsMobile(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const mediaQuery = window.matchMedia(MOBILE_MEDIA_QUERY);
+  mediaQuery.addEventListener("change", onStoreChange);
+  return () => mediaQuery.removeEventListener("change", onStoreChange);
+}
+
+function getIsMobileSnapshot(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(MOBILE_MEDIA_QUERY).matches;
+}
+
+function getIsMobileServerSnapshot(): boolean {
+  return false;
+}
 
 const STATUS_META = {
   mastered: {
@@ -49,7 +71,13 @@ function ConceptNodeCardComponent({ data }: NodeProps<ConceptFlowNode>) {
     onRetryPack,
   } = data;
 
+  const isMobile = useSyncExternalStore(
+    subscribeIsMobile,
+    getIsMobileSnapshot,
+    getIsMobileServerSnapshot
+  );
   const isZoomedOut = useViewportStore((state) => state.transform[2] < 0.72);
+  const isCompact = isMobile && isZoomedOut;
   const prevMasteryRef = useRef<number>(pMastery);
   const enteredWorkspaceRef = useRef<string | null>(null);
   const [pulseNonce, setPulseNonce] = useState(0);
@@ -171,19 +199,19 @@ function ConceptNodeCardComponent({ data }: NodeProps<ConceptFlowNode>) {
       {/* Crisp flat-elevated Linear/Vercel card (physically stationary on hover) */}
       <div
         className={`cge-node-card flex w-[264px] flex-col justify-center ${minHeightClass} ${stateRingClass} ${
-          isZoomedOut ? zoomedOutBorderClass : ""
+          isCompact ? zoomedOutBorderClass : ""
         }`}
       >
         {leftAccentColor && (
           <span
             aria-hidden="true"
             className={`absolute bottom-0 left-0 top-0 ${
-              isZoomedOut ? "w-[4px]" : "w-[3px]"
+              isCompact ? "w-[4px]" : "w-[3px]"
             } ${leftAccentColor}`}
           />
         )}
 
-        {isZoomedOut ? (
+        {isCompact ? (
           <div className="flex flex-1 items-center justify-center gap-2.5 px-4 py-3 pl-5">
             <span
               aria-hidden="true"
