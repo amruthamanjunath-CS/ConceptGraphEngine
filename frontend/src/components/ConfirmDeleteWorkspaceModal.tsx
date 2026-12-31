@@ -3,6 +3,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, Loader2, Trash2, X } from "lucide-react";
 import { buttonTap, modalBackdrop, modalPanel } from "@/lib/motion";
+import { useBackToClose } from "@/lib/useBackToClose";
 
 interface ConfirmDeleteWorkspaceModalProps {
   isOpen: boolean;
@@ -21,6 +22,8 @@ export function ConfirmDeleteWorkspaceModal({
   onCancel,
   onConfirm,
 }: ConfirmDeleteWorkspaceModalProps) {
+  useBackToClose(isOpen, onCancel, "confirmDeleteWorkspaceModal");
+
   return (
     <AnimatePresence>
       {isOpen && (

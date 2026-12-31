@@ -69,6 +69,7 @@ import {
   saveActiveWorkspaceId,
 } from "@/lib/auth";
 import type { LayoutDirection } from "@/lib/graphLayout";
+import { useBackToClose } from "@/lib/useBackToClose";
 
 function isWrittenQuestionType(fmt: QuestionType): boolean {
   return fmt === "short_answer" || fmt === "long_answer" || fmt === "applied";
@@ -455,6 +456,12 @@ export default function HomePage() {
       }
     },
     []
+  );
+
+  useBackToClose(
+    viewMode === "focus" || viewMode === "past_paper",
+    () => switchViewMode("graph"),
+    "workspaceSubView"
   );
 
   const clearDiagnosticState = useCallback(() => {

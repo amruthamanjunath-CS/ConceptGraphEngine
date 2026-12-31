@@ -13,6 +13,7 @@ import {
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, deleteAccount, type AuthUser } from "@/lib/api";
 import { buttonTap, modalBackdrop, modalPanel } from "@/lib/motion";
+import { useBackToClose } from "@/lib/useBackToClose";
 
 interface AccountSettingsModalProps {
   isOpen: boolean;
@@ -36,6 +37,28 @@ export function AccountSettingsModal({
   const [showPassword, setShowPassword] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useBackToClose(
+    isOpen,
+    () => {
+      if (!deleting) {
+        onClose();
+      }
+    },
+    "accountSettingsModal"
+  );
+
+  useBackToClose(
+    isOpen && confirmingDelete,
+    () => {
+      if (!deleting) {
+        setConfirmingDelete(false);
+        setPassword("");
+        setError(null);
+      }
+    },
+    "accountDeleteConfirm"
+  );
 
   useEffect(() => {
     if (isOpen) {

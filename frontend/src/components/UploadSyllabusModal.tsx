@@ -29,6 +29,7 @@ import {
   SPRING_ACCORDION,
   SPRING_GENTLE,
 } from "@/lib/motion";
+import { useBackToClose } from "@/lib/useBackToClose";
 
 interface UploadSyllabusModalProps {
   isOpen: boolean;
@@ -480,6 +481,8 @@ export function UploadSyllabusModal({
     completedRef.current = false;
     onClose();
   }
+
+  useBackToClose(isOpen, resetAndClose, "uploadSyllabusModal");
 
   async function handleOpenTopicMap() {
     if (openingWorkspace) {

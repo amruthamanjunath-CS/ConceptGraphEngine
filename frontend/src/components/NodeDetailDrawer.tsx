@@ -12,6 +12,7 @@ import {
   getMasteryStatus,
   getNodeTags,
 } from "@/lib/graphLayout";
+import { useBackToClose } from "@/lib/useBackToClose";
 
 interface NodeDetailDrawerProps {
   node: ConceptNode | null;
@@ -34,6 +35,8 @@ export function NodeDetailDrawer({
   onPrioritizeNode,
   onRetryPack,
 }: NodeDetailDrawerProps) {
+  useBackToClose(Boolean(node), onClose, "nodeDetailDrawer");
+
   if (!node) {
     return null;
   }

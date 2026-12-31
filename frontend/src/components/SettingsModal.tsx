@@ -22,6 +22,7 @@ import {
   modalPanel,
   SPRING_ACCORDION,
 } from "@/lib/motion";
+import { useBackToClose } from "@/lib/useBackToClose";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -152,6 +153,16 @@ export function SettingsModal({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+
+  useBackToClose(
+    isOpen,
+    () => {
+      if (!saving) {
+        onClose();
+      }
+    },
+    "settingsModal"
+  );
 
   const wasOpenRef = useRef(false);
 
