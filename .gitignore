@@ -35,3 +35,5 @@ backend/uploads/
 # OS & editor files
 .DS_Store
 Thumbs.db
+#README
+PROJECT_RULES.md
