@@ -14,7 +14,7 @@ import {
 } from "@xyflow/react";
 import { motion } from "framer-motion";
 import { ArrowDownUp, ArrowLeftRight, Maximize2, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type {
   NodeMasteryRead,
   RootGapStep,
@@ -32,6 +32,28 @@ import { buttonTap } from "@/lib/motion";
 import { ConceptNodeCard } from "./ConceptNodeCard";
 import { ConstellationBackground } from "./ConstellationBackground";
 import { useTheme } from "./ThemeProvider";
+
+const MOBILE_MEDIA_QUERY = "(max-width: 767px)";
+
+function subscribeIsMobile(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const mediaQuery = window.matchMedia(MOBILE_MEDIA_QUERY);
+  mediaQuery.addEventListener("change", onStoreChange);
+  return () => mediaQuery.removeEventListener("change", onStoreChange);
+}
+
+function getIsMobileSnapshot(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(MOBILE_MEDIA_QUERY).matches;
+}
+
+function getIsMobileServerSnapshot(): boolean {
+  return false;
+}
 
 const nodeTypes: NodeTypes = {
   conceptNode: ConceptNodeCard,
@@ -61,6 +83,11 @@ function GraphCanvasInner({
   onClearRootGapTrace,
 }: ConceptGraphCanvasProps) {
   const { isDark } = useTheme();
+  const isMobile = useSyncExternalStore(
+    subscribeIsMobile,
+    getIsMobileSnapshot,
+    getIsMobileServerSnapshot
+  );
   const { fitView } = useReactFlow();
   const containerRef = useRef<HTMLDivElement>(null);
   const lastFittedWorkspaceIdRef = useRef<string | null>(null);
@@ -87,22 +114,33 @@ function GraphCanvasInner({
     [graph, positions, masteryByNodeId, rootGapTrace, selectedNodeId, direction, onRetryNodePack]
   );
 
-  // Unique permanent marker IDs per state & theme — never mutated, never recreated on selection changes.
-  const markerDefs = useMemo<EdgeMarkerSet>(
-    () =>
-      isDark
+  // Unique permanent marker IDs per state, theme & viewport — never mutated, never recreated on selection changes.
+  const markerDefs = useMemo<EdgeMarkerSet>(() => {
+    if (isMobile) {
+      return isDark
         ? {
-            base: "cge-arrow-inactive-dark",
-            active: "cge-arrow-active-dark",
+            base: "cge-arrow-mobile-inactive-dark",
+            active: "cge-arrow-mobile-active-dark",
             trace: "cge-arrow-trace-dark",
           }
         : {
-            base: "cge-arrow-inactive-light",
-            active: "cge-arrow-active-light",
+            base: "cge-arrow-mobile-inactive-light",
+            active: "cge-arrow-mobile-active-light",
             trace: "cge-arrow-trace-light",
-          },
-    [isDark]
-  );
+          };
+    }
+    return isDark
+      ? {
+          base: "cge-arrow-inactive-dark",
+          active: "cge-arrow-active-dark",
+          trace: "cge-arrow-trace-dark",
+        }
+      : {
+          base: "cge-arrow-inactive-light",
+          active: "cge-arrow-active-light",
+          trace: "cge-arrow-trace-light",
+        };
+  }, [isDark, isMobile]);
 
   // 3. Single source of truth for arrow highlighting: selectedNodeId ONLY (non-interactive edges).
   const edges = useMemo(
@@ -112,9 +150,10 @@ function GraphCanvasInner({
         rootGapTrace,
         selectedNodeId,
         isDark,
+        isMobile,
         markerDefs,
       }),
-    [graph, rootGapTrace, selectedNodeId, isDark, markerDefs]
+    [graph, rootGapTrace, selectedNodeId, isDark, isMobile, markerDefs]
   );
 
   const runManualFitView = useCallback(
@@ -239,6 +278,82 @@ function GraphCanvasInner({
             refY="0"
             markerWidth="32"
             markerHeight="32"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#4F46E5"
+              stroke="#4F46E5"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-mobile-inactive-dark"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="32"
+            markerHeight="32"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#818CF8"
+              stroke="#818CF8"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-mobile-inactive-light"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="32"
+            markerHeight="32"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#6366F1"
+              stroke="#6366F1"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-mobile-active-dark"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="36"
+            markerHeight="36"
+            orient="auto-start-reverse"
+            markerUnits="userSpaceOnUse"
+          >
+            <polyline
+              points="-5,-4 0,0 -5,4 -5,-4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="#A5B4FC"
+              stroke="#A5B4FC"
+              strokeWidth="1"
+            />
+          </marker>
+          <marker
+            id="cge-arrow-mobile-active-light"
+            viewBox="-10 -10 20 20"
+            refX="0"
+            refY="0"
+            markerWidth="36"
+            markerHeight="36"
             orient="auto-start-reverse"
             markerUnits="userSpaceOnUse"
           >

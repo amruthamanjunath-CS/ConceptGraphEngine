@@ -214,9 +214,10 @@ export function buildFlowEdges(params: {
   selectedNodeId: string | null;
   hoveredNodeId?: string | null;
   isDark: boolean;
+  isMobile?: boolean;
   markerDefs?: EdgeMarkerSet;
 }): Edge[] {
-  const { graph, rootGapTrace, selectedNodeId, isDark, markerDefs } = params;
+  const { graph, rootGapTrace, selectedNodeId, isDark, isMobile = false, markerDefs } = params;
 
   const traceEdgePairs = new Set<string>();
   for (let i = 0; i < rootGapTrace.length - 1; i += 1) {
@@ -225,15 +226,37 @@ export function buildFlowEdges(params: {
     traceEdgePairs.add(`${prereq.node_id}->${dependent.node_id}`);
   }
 
-  const baseEdgeColor = isDark ? "#334155" : "#94A3B8";
-  const activeEdgeColor = isDark ? "#6366F1" : "#4F46E5";
+  const baseEdgeColor = isMobile
+    ? isDark
+      ? "#818CF8"
+      : "#6366F1"
+    : isDark
+      ? "#334155"
+      : "#94A3B8";
+  const activeEdgeColor = isMobile
+    ? isDark
+      ? "#A5B4FC"
+      : "#4F46E5"
+    : isDark
+      ? "#6366F1"
+      : "#4F46E5";
   const traceEdgeColor = isDark ? "#F43F5E" : "#E11D48";
   const traceLabelFill = isDark ? "#FDA4AF" : "#BE123C";
   const traceLabelBg = isDark ? "#0F172A" : "#FFFFFF";
 
   const resolvedMarkers: EdgeMarkerSet = markerDefs ?? {
-    base: { type: MarkerType.ArrowClosed, color: baseEdgeColor, width: 13, height: 13 },
-    active: { type: MarkerType.ArrowClosed, color: activeEdgeColor, width: 16, height: 16 },
+    base: {
+      type: MarkerType.ArrowClosed,
+      color: baseEdgeColor,
+      width: isMobile ? 15 : 13,
+      height: isMobile ? 15 : 13,
+    },
+    active: {
+      type: MarkerType.ArrowClosed,
+      color: activeEdgeColor,
+      width: isMobile ? 18 : 16,
+      height: isMobile ? 18 : 16,
+    },
     trace: { type: MarkerType.ArrowClosed, color: traceEdgeColor, width: 18, height: 18 },
   };
 
@@ -247,8 +270,8 @@ export function buildFlowEdges(params: {
     );
 
     let strokeColor = baseEdgeColor;
-    let strokeWidth = 1.5;
-    let edgeClassName = "cge-edge-idle";
+    let strokeWidth = isMobile ? 2 : 1.5;
+    let edgeClassName = isMobile ? "cge-edge-mobile-idle" : "cge-edge-idle";
     let markerEnd: EdgeMarkerType = resolvedMarkers.base;
 
     if (isTraceEdge) {
@@ -258,10 +281,10 @@ export function buildFlowEdges(params: {
       markerEnd = resolvedMarkers.trace;
     } else if (isConnected) {
       strokeColor = activeEdgeColor;
-      strokeWidth = 2;
+      strokeWidth = isMobile ? 2.5 : 2;
       edgeClassName = "cge-edge-active";
       markerEnd = resolvedMarkers.active;
-    } else if (hasSelection) {
+    } else if (hasSelection && !isMobile) {
       edgeClassName = "cge-edge-dimmed";
     }
 
