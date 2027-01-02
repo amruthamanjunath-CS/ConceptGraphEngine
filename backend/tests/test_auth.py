@@ -614,3 +614,184 @@ async def test_delete_account_password_verification_cascade_and_reregister(test_
             }
     finally:
         await engine.dispose()
+
+
+async def test_google_auth_unavailable_when_client_id_unset(db_session, test_settings) -> None:
+    """POST /api/auth/google returns 503 when GOOGLE_CLIENT_ID is not configured."""
+    app = _build_test_app(db_session, make_test_settings(google_client_id=None))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        resp = await client.post("/api/auth/google", json={"credential": "fake-id-token"})
+        assert resp.status_code == 503
+
+
+async def test_google_auth_new_user_returning_user_and_delete_by_email(
+    db_session, monkeypatch
+) -> None:
+    """Google OAuth creates user with hashed_password=None, reuses on return, blocks password login, and deletes by email."""
+    from sqlalchemy import select
+
+    from app.api.routes import auth as auth_routes
+    from app.models.user import User
+
+    google_settings = make_test_settings(google_client_id="test-client-id.apps.googleusercontent.com")
+    app = _build_test_app(db_session, google_settings)
+
+    def _fake_verify(token: str, _request, audience: str):
+        assert audience == "test-client-id.apps.googleusercontent.com"
+        if token == "valid-google-token":
+            return {
+                "email": "  Grace.Hopper@Example.COM ",
+                "email_verified": True,
+                "name": "Grace Hopper",
+                "sub": "google-sub-123",
+            }
+        if token == "unverified-google-token":
+            return {
+                "email": "unverified@example.com",
+                "email_verified": False,
+                "name": "Unverified User",
+                "sub": "google-sub-456",
+            }
+        raise ValueError("Invalid token")
+
+    monkeypatch.setattr(auth_routes.id_token, "verify_oauth2_token", _fake_verify)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        # Invalid token -> 401
+        bad = await client.post("/api/auth/google", json={"credential": "bad-token"})
+        assert bad.status_code == 401
+
+        # Unverified email -> 403
+        unverified = await client.post(
+            "/api/auth/google", json={"credential": "unverified-google-token"}
+        )
+        assert unverified.status_code == 403
+
+        # New user created with normalized email and auth_provider="google"
+        first = await client.post("/api/auth/google", json={"credential": "valid-google-token"})
+        assert first.status_code == 200
+        first_data = first.json()
+        assert first_data["token_type"] == "bearer"
+        assert first_data["user"]["email"] == "grace.hopper@example.com"
+        assert first_data["user"]["full_name"] == "Grace Hopper"
+        assert first_data["user"]["auth_provider"] == "google"
+        google_headers = {"Authorization": f"Bearer {first_data['access_token']}"}
+
+        # DB row has hashed_password=None and auth_provider="google"
+        row = (
+            await db_session.execute(select(User).where(User.email == "grace.hopper@example.com"))
+        ).scalar_one()
+        assert row.hashed_password is None
+        assert row.auth_provider == "google"
+
+        # Returning Google user gets the same user ID
+        second = await client.post("/api/auth/google", json={"credential": "valid-google-token"})
+        assert second.status_code == 200
+        assert second.json()["user"]["id"] == first_data["user"]["id"]
+
+        # Google-only account cannot log in with password
+        pw_attempt = await client.post(
+            "/api/auth/login",
+            json={"email": "grace.hopper@example.com", "password": "any-password"},
+        )
+        assert pw_attempt.status_code == 401
+
+        # DELETE /api/auth/me for Google account requires confirm_email
+        missing_email = await client.request(
+            "DELETE",
+            "/api/auth/me",
+            headers=google_headers,
+            json={"password": "ignored"},
+        )
+        assert missing_email.status_code == 422
+
+        wrong_email = await client.request(
+            "DELETE",
+            "/api/auth/me",
+            headers=google_headers,
+            json={"confirm_email": "someone.else@example.com"},
+        )
+        assert wrong_email.status_code == 403
+
+        ok_del = await client.request(
+            "DELETE",
+            "/api/auth/me",
+            headers=google_headers,
+            json={"confirm_email": "  GRACE.HOPPER@EXAMPLE.COM "},
+        )
+        assert ok_del.status_code == 200
+        assert ok_del.json() == {"deleted": True, "deleted_workspace_count": 0}
+        assert (await client.get("/api/auth/me", headers=google_headers)).status_code == 401
+
+
+async def test_google_auth_links_existing_local_user_and_case_insensitive_login(
+    db_session, monkeypatch
+) -> None:
+    """Case-insensitive/trimmed email login works, and Google OAuth signs into existing local account."""
+    from app.api.routes import auth as auth_routes
+
+    google_settings = make_test_settings(google_client_id="test-client-id.apps.googleusercontent.com")
+    app = _build_test_app(db_session, google_settings)
+
+    def _fake_verify(token: str, _request, audience: str):
+        assert audience == "test-client-id.apps.googleusercontent.com"
+        return {
+            "email": "Ada.Lovelace@Example.COM",
+            "email_verified": True,
+            "name": "Ada Google",
+            "sub": "google-sub-ada",
+        }
+
+    monkeypatch.setattr(auth_routes.id_token, "verify_oauth2_token", _fake_verify)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        # Register with mixed case and surrounding spaces (mobile keyboard behavior)
+        reg = await client.post(
+            "/api/auth/register",
+            json={
+                "email": "  Ada.Lovelace@Example.com  ",
+                "full_name": "Ada Lovelace",
+                "password": "Password123!",
+            },
+        )
+        assert reg.status_code == 201
+        local_user = reg.json()["user"]
+        assert local_user["email"] == "ada.lovelace@example.com"
+        assert local_user["auth_provider"] == "local"
+
+        # Login with different casing and spaces
+        login_resp = await client.post(
+            "/api/auth/login",
+            json={
+                "email": " ADA.LOVELACE@example.COM ",
+                "password": "Password123!",
+            },
+        )
+        assert login_resp.status_code == 200
+        assert login_resp.json()["user"]["id"] == local_user["id"]
+
+        # Google sign-in matches existing local user and preserves auth_provider="local"
+        google_resp = await client.post(
+            "/api/auth/google",
+            json={"credential": "valid-ada-token"},
+        )
+        assert google_resp.status_code == 200
+        assert google_resp.json()["user"]["id"] == local_user["id"]
+        assert google_resp.json()["user"]["auth_provider"] == "local"
+
+        # Local account still logs in with password
+        login_after = await client.post(
+            "/api/auth/login",
+            json={"email": "ada.lovelace@example.com", "password": "Password123!"},
+        )
+        assert login_after.status_code == 200

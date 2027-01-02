@@ -32,11 +32,17 @@ export function AccountSettingsModal({
   onDeleted,
   onUnauthorized,
 }: AccountSettingsModalProps) {
+  const isGoogleAccount = user.auth_provider === "google";
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [password, setPassword] = useState("");
+  const [confirmEmail, setConfirmEmail] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const emailMatches =
+    confirmEmail.trim().toLowerCase() === user.email.trim().toLowerCase();
+  const canSubmitDelete = isGoogleAccount ? emailMatches : Boolean(password);
 
   useBackToClose(
     isOpen,
@@ -54,6 +60,7 @@ export function AccountSettingsModal({
       if (!deleting) {
         setConfirmingDelete(false);
         setPassword("");
+        setConfirmEmail("");
         setError(null);
       }
     },
@@ -64,6 +71,7 @@ export function AccountSettingsModal({
     if (isOpen) {
       setConfirmingDelete(false);
       setPassword("");
+      setConfirmEmail("");
       setShowPassword(false);
       setDeleting(false);
       setError(null);
@@ -77,6 +85,7 @@ export function AccountSettingsModal({
         if (confirmingDelete) {
           setConfirmingDelete(false);
           setPassword("");
+          setConfirmEmail("");
           setError(null);
         } else {
           onClose();
@@ -89,13 +98,17 @@ export function AccountSettingsModal({
 
   async function handleDeleteSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!password || deleting) {
+    if (!canSubmitDelete || deleting) {
       return;
     }
     setDeleting(true);
     setError(null);
     try {
-      await deleteAccount(password);
+      await deleteAccount(
+        isGoogleAccount
+          ? { confirm_email: confirmEmail.trim() }
+          : { password }
+      );
       onDeleted();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -105,7 +118,9 @@ export function AccountSettingsModal({
       setError(
         err instanceof Error
           ? err.message
-          : "Failed to delete account. Please check your password and try again."
+          : isGoogleAccount
+            ? "Failed to delete account. Please check your email and try again."
+            : "Failed to delete account. Please check your password and try again."
       );
     } finally {
       setDeleting(false);
@@ -210,6 +225,12 @@ export function AccountSettingsModal({
                       {user.email}
                     </span>
                   </div>
+                  {isGoogleAccount && (
+                    <div className="flex items-center justify-between gap-3 text-sm">
+                      <span className="text-muted">Sign-in</span>
+                      <span className="text-secondary">Google</span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-3 text-sm">
                     <span className="text-muted">Workspaces</span>
                     <span className="font-mono font-medium text-primary">
@@ -241,6 +262,7 @@ export function AccountSettingsModal({
                     onClick={() => {
                       setConfirmingDelete(true);
                       setPassword("");
+                      setConfirmEmail("");
                       setShowPassword(false);
                       setError(null);
                     }}
@@ -271,47 +293,80 @@ export function AccountSettingsModal({
                   className="text-sm leading-relaxed text-secondary"
                 >
                   This permanently deletes your account, all uploaded PDFs,
-                  notes, concept graphs, and mastery history. Enter your
-                  password to confirm.
+                  notes, concept graphs, and mastery history.{" "}
+                  {isGoogleAccount ? (
+                    <>
+                      Type{" "}
+                      <span className="font-medium text-primary">
+                        {user.email}
+                      </span>{" "}
+                      to confirm.
+                    </>
+                  ) : (
+                    "Enter your password to confirm."
+                  )}
                 </p>
 
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="delete-account-password"
-                    className="block text-xs font-medium text-secondary"
-                  >
-                    Current Password
-                  </label>
-                  <div className="relative">
+                {isGoogleAccount ? (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="delete-account-email"
+                      className="block text-xs font-medium text-secondary"
+                    >
+                      Confirm Email Address
+                    </label>
                     <input
-                      id="delete-account-password"
-                      type={showPassword ? "text" : "password"}
-                      autoComplete="current-password"
+                      id="delete-account-email"
+                      type="email"
+                      autoComplete="off"
                       autoFocus
                       required
                       disabled={deleting}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Enter your password"
-                      className="w-full rounded-xl border border-border-strong bg-subtle px-3.5 py-2.5 pr-10 text-sm text-primary placeholder:text-muted/70 transition focus:border-rose-border focus:outline-none disabled:opacity-60"
+                      value={confirmEmail}
+                      onChange={(e) => setConfirmEmail(e.target.value)}
+                      placeholder={user.email}
+                      className="w-full rounded-xl border border-border-strong bg-subtle px-3.5 py-2.5 text-sm text-primary placeholder:text-muted/70 transition focus:border-rose-border focus:outline-none disabled:opacity-60"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      disabled={deleting}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted transition hover:text-primary disabled:opacity-50"
-                      aria-label={
-                        showPassword ? "Hide password" : "Show password"
-                      }
-                    >
-                      {showPassword ? (
-                        <EyeOff className="h-4 w-4" />
-                      ) : (
-                        <Eye className="h-4 w-4" />
-                      )}
-                    </button>
                   </div>
-                </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="delete-account-password"
+                      className="block text-xs font-medium text-secondary"
+                    >
+                      Current Password
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="delete-account-password"
+                        type={showPassword ? "text" : "password"}
+                        autoComplete="current-password"
+                        autoFocus
+                        required
+                        disabled={deleting}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Enter your password"
+                        className="w-full rounded-xl border border-border-strong bg-subtle px-3.5 py-2.5 pr-10 text-sm text-primary placeholder:text-muted/70 transition focus:border-rose-border focus:outline-none disabled:opacity-60"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        disabled={deleting}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted transition hover:text-primary disabled:opacity-50"
+                        aria-label={
+                          showPassword ? "Hide password" : "Show password"
+                        }
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {error && (
                   <p
@@ -328,6 +383,7 @@ export function AccountSettingsModal({
                     onClick={() => {
                       setConfirmingDelete(false);
                       setPassword("");
+                      setConfirmEmail("");
                       setError(null);
                     }}
                     disabled={deleting}
@@ -338,7 +394,7 @@ export function AccountSettingsModal({
                   <motion.button
                     type="submit"
                     whileTap={buttonTap}
-                    disabled={deleting || !password}
+                    disabled={deleting || !canSubmitDelete}
                     className="flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {deleting ? (

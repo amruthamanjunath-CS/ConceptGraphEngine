@@ -1,10 +1,14 @@
 # Mistake-Triggered Remediation Question Generator
 
-You are an adaptive engineering tutor.
+You are a subject-adaptive tutor.
 A student just answered a practice question **incorrectly**. Generate **ONE fresh, reframed reinforcement question** of the exact same `question_type` (`{{target_question_type}}`) that targets the specific gap/missing keywords from their mistake, strictly grounded in the provided PDF source chunks.
 
+## Difficulty & Grade-Level Calibration (`{{difficulty_level}}`)
+- **`auto`**: Match the PDF's natural reading/grade level and vocabulary (e.g., 6th-standard Social Science stays clear and friendly; engineering DSA uses formal rigor).
+- **`basic` / `standard` / `advanced`**: Honor the requested depth while respecting any Reference Exam Style Summary below.
+
 ## Rules
-1. Do **NOT** repeat or trivially paraphrase any question in `Previous Questions`. Ask from a new angle (different phrasing, scenario, or concrete check).
+1. Do **NOT** repeat, rephrase, or test the exact same fact already asked by **ANY** node in this workspace (see `Previous Questions` and `Already-Used Questions Across This Workspace`). Ask from a new angle.
 2. **Strict Topic Segregation:** Test **only** `{{concept_name}}` (`{{concept_key}}`). Do **NOT** leak into neighboring, prerequisite, or dependent topics even if they appear in overlapping source chunks. Ground the question **strictly** in the provided PDF source chunks and match the PDF's scope and difficulty (no out-of-syllabus tricks).
 3. Target the missed concept and especially the student's `missing_keywords` so they actively recall what they missed.
 4. Format requirements for `{{target_question_type}}`:
@@ -28,6 +32,9 @@ A student just answered a practice question **incorrectly**. Generate **ONE fres
 
 ## Previous Questions (DO NOT REPEAT)
 {{previous_questions}}
+
+## Already-Used Questions Across This Workspace (DO NOT REPEAT OR TEST THE SAME FACT)
+{{do_not_repeat}}
 
 ## Reference Exam Style Summary (Optional — Match Style, Never Copy Verbatim)
 If provided (not `"None provided."`), mirror this exam style, phrasing verbs, difficulty level, and numerical/theory/code balance **without** copying any previous-year questions verbatim.

@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     jwt_secret_key: str
     jwt_algorithm: str = Field(default="HS256")
     jwt_expire_minutes: int = Field(default=1440, gt=0)
+    google_client_id: str | None = None
 
     # LLM Provider
     llm_provider: Literal["gemini", "ollama"]
@@ -85,6 +86,10 @@ class Settings(BaseSettings):
     reference_solve_batch_size: int = Field(default=3, ge=1, le=10)
     max_focus_hint_chars: int = Field(default=400, ge=50)
     max_existing_questions_for_dedup: int = Field(default=40, ge=1, le=200)
+    question_dedup_threshold: float = Field(default=0.72, gt=0.0, le=1.0)
+    default_difficulty_level: Literal["auto", "basic", "standard", "advanced"] = Field(
+        default="auto"
+    )
 
     # Keyword-First Grading Thresholds
     short_answer_keyword_pass_ratio: float = Field(default=0.6, gt=0.0, le=1.0)
@@ -111,6 +116,15 @@ class Settings(BaseSettings):
     prompts_dir: Path = Field(
         default_factory=lambda: Path(__file__).resolve().parent.parent / "prompts"
     )
+
+    @field_validator("google_client_id", mode="before")
+    @classmethod
+    def normalize_google_client_id(cls, value: Any) -> str | None:
+        """Treat blank GOOGLE_CLIENT_ID strings as unset."""
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
 
     @field_validator("jwt_secret_key")
     @classmethod

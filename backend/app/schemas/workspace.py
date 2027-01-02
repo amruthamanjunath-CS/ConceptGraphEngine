@@ -9,6 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.config import Settings
 
 WorkspaceSourceMode = Literal["notes", "syllabus"]
+WorkspaceDifficultyLevel = Literal["auto", "basic", "standard", "advanced"]
+SUPPORTED_DIFFICULTY_LEVELS: tuple[WorkspaceDifficultyLevel, ...] = (
+    "auto",
+    "basic",
+    "standard",
+    "advanced",
+)
 
 
 class ReferencePaperStylePayload(BaseModel):
@@ -64,6 +71,7 @@ class WorkspaceSettingsUpdateRequest(WorkspaceBKTSettingsOverride):
     """Partial update payload for PATCH /api/workspaces/{id}/settings."""
 
     is_public: bool | None = None
+    difficulty_level: WorkspaceDifficultyLevel | None = None
 
 
 class RemovedEdgeInfo(BaseModel):
@@ -90,6 +98,7 @@ class WorkspaceIngestResponse(BaseModel):
     ingest_progress: int = 100
     ingest_stage: str | None = None
     source_mode: WorkspaceSourceMode = "notes"
+    difficulty_level: WorkspaceDifficultyLevel = "auto"
     reference_filename: str | None = None
     reference_style_summary: str | None = None
     enabled_question_types: list[str] = Field(default_factory=list)
@@ -122,6 +131,7 @@ class WorkspaceIngestStatusResponse(BaseModel):
     ingest_stage: str | None = None
     ingest_error: str | None = None
     source_mode: WorkspaceSourceMode = "notes"
+    difficulty_level: WorkspaceDifficultyLevel = "auto"
     reference_filename: str | None = None
     reference_style_summary: str | None = None
     enabled_question_types: list[str] = Field(default_factory=list)
@@ -145,6 +155,7 @@ class WorkspaceSummary(BaseModel):
     ingest_status: str = "completed"
     ingest_progress: int = 100
     source_mode: WorkspaceSourceMode = "notes"
+    difficulty_level: WorkspaceDifficultyLevel = "auto"
     reference_filename: str | None = None
     reference_style_summary: str | None = None
     enabled_question_types: list[str] = Field(default_factory=list)
@@ -167,6 +178,7 @@ class PublicWorkspaceSummary(BaseModel):
     workspace_id: UUID
     title: str
     source_mode: WorkspaceSourceMode = "notes"
+    difficulty_level: WorkspaceDifficultyLevel = "auto"
     node_count: int
     edge_count: int
     cached_question_count: int = 0
@@ -208,6 +220,7 @@ class WorkspaceSettingsUpdateResponse(BaseModel):
 
     workspace_id: UUID
     is_public: bool = False
+    difficulty_level: WorkspaceDifficultyLevel = "auto"
     settings: WorkspaceBKTSettings
     updated_at: datetime
 

@@ -14,7 +14,7 @@ Given the indexed source chunks extracted from an uploaded course syllabus or st
    - `difficulty_tier`: optional integer `1` (introductory) to `5` (advanced).
    - `tags`: relevant short lowercase topic tags.
    - `module_hint`: the explicit unit/chapter/module heading from the PDF if present.
-   - `source_chunk_indices`: list of 0-based integer chunk indices (from `[Chunk X | ...]` headers below) that directly teach or define this concept. Include every chunk covering this concept. If a topic starts or ends mid-page inside an overlapping boundary chunk, include that boundary chunk in **every** concept node whose content appears in it so no subtopic is skipped between neighboring nodes.
+   - `source_chunk_indices`: list of 0-based integer chunk indices (from `[Chunk X | ...]` headers below) that **directly teach or define** this specific concept. Assign each node its **own dedicated chunk range** covering that exact topic's content — do **NOT** assign introductory/overview chunk `0` or table-of-contents pages to topics taught in later chunks. Only include a boundary chunk in two neighboring nodes when the topic genuinely splits mid-page across that chunk.
 6. Identify directed prerequisite relationships (`edges`), where `source_key` MUST be understood before `target_key`.
 7. Assign each edge a `weight` strictly in `(0.0, 1.0]` representing how essential the prerequisite is (`1.0` = strictly required foundation, `0.3` = helpful background), and a concise `rationale`.
 8. Avoid creating circular dependencies. Only include concepts and dependencies explicitly grounded in the provided document text.

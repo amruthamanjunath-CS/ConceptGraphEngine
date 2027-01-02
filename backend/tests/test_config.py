@@ -97,7 +97,16 @@ def test_default_llm_timeout_and_prefetch_config(test_settings: Settings) -> Non
     ]
     assert minimal.jwt_algorithm == "HS256"
     assert minimal.jwt_expire_minutes == 1440
+    assert minimal.google_client_id is None
     assert test_settings.diagnostic_prefetch_count == 2
+
+
+def test_google_client_id_blank_normalizes_to_none() -> None:
+    """Blank GOOGLE_CLIENT_ID should normalize to None."""
+    blank = make_test_settings(google_client_id="   ")
+    assert blank.google_client_id is None
+    configured = make_test_settings(google_client_id="  12345.apps.googleusercontent.com  ")
+    assert configured.google_client_id == "12345.apps.googleusercontent.com"
 
 
 def test_jwt_secret_key_required_and_non_blank() -> None:

@@ -36,7 +36,59 @@ GENERATE_STUDY_PACK_SYLLABUS_PROMPT_NAME = "generate_study_pack_syllabus"
 GENERATE_MORE_QUESTIONS_PROMPT_NAME = "generate_more_questions"
 _MAX_PACK_ERROR_LENGTH = 240
 _STEM_CLEAN_RE = re.compile(r"[^a-z0-9\s]+")
-_DUPLICATE_STEM_SIMILARITY_THRESHOLD = 0.88
+_DUPLICATE_CHAR_FLOOR = 0.92
+_MAX_SCOPED_CHUNKS_PER_NODE = 3
+_WORD_RE = re.compile(r"[a-z0-9]{2,}")
+_STEM_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "about",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "can",
+        "did",
+        "do",
+        "does",
+        "following",
+        "for",
+        "from",
+        "how",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "should",
+        "that",
+        "the",
+        "these",
+        "this",
+        "those",
+        "to",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+    }
+)
+_GENERIC_MODULE_WORDS: frozenset[str] = frozenset(
+    {"chapter", "module", "unit", "section", "part", "week", "lesson", "topic"}
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +138,15 @@ class _WorkspacePackQueue:
 
 
 _workspace_queues: dict[UUID, _WorkspacePackQueue] = {}
+_workspace_save_locks: dict[UUID, asyncio.Lock] = {}
+
+
+def _get_workspace_save_lock(workspace_id: UUID) -> asyncio.Lock:
+    lock = _workspace_save_locks.get(workspace_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _workspace_save_locks[workspace_id] = lock
+    return lock
 
 
 def is_workspace_pack_pool_active(workspace_id: UUID) -> bool:
@@ -97,9 +158,185 @@ def is_workspace_pack_pool_active(workspace_id: UUID) -> bool:
 def cancel_workspace_pack_queue(workspace_id: UUID) -> None:
     """Clear any queued in-memory study pack tasks for a deleted workspace."""
     state = _workspace_queues.pop(workspace_id, None)
+    _workspace_save_locks.pop(workspace_id, None)
     if state is not None:
         state.queued_ids.clear()
         state.active = False
+
+
+def _stem_token_light(token: str) -> str:
+    """Lightweight plural/suffix normalization for token-overlap deduplication."""
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith("es") and token[-3] in {"s", "x", "z", "h"}:
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def _normalize_stem_for_dedup(text: str) -> str:
+    """Normalize a question stem for deterministic duplicate comparison."""
+    cleaned = _STEM_CLEAN_RE.sub(" ", text.strip().casefold())
+    return " ".join(cleaned.split())
+
+
+def _tokenize_stem_for_dedup(norm_text: str) -> frozenset[str]:
+    """Return stemmed content tokens from an already-normalized question stem."""
+    raw_tokens = norm_text.split()
+    if not raw_tokens:
+        return frozenset()
+    content = [_stem_token_light(tok) for tok in raw_tokens if tok not in _STEM_STOPWORDS]
+    if not content:
+        content = [_stem_token_light(tok) for tok in raw_tokens]
+    return frozenset(content)
+
+
+def _is_duplicate_stem(
+    candidate_norm: str,
+    existing_norms: list[str],
+    threshold: float = 0.72,
+    existing_token_sets: list[frozenset[str]] | None = None,
+) -> bool:
+    """Return True if candidate matches or exceeds token-overlap / near-exact similarity."""
+    if not candidate_norm:
+        return True
+    cand_tokens = _tokenize_stem_for_dedup(candidate_norm)
+    char_threshold = min(1.0, max(threshold, _DUPLICATE_CHAR_FLOOR))
+    token_sets = existing_token_sets
+    if token_sets is None:
+        token_sets = [_tokenize_stem_for_dedup(ex) for ex in existing_norms]
+
+    for existing, ex_tokens in zip(existing_norms, token_sets, strict=False):
+        if not existing:
+            continue
+        if candidate_norm == existing:
+            return True
+        if cand_tokens and ex_tokens:
+            union_size = len(cand_tokens | ex_tokens)
+            if union_size > 0 and (len(cand_tokens & ex_tokens) / union_size) >= threshold:
+                return True
+        if SequenceMatcher(None, candidate_norm, existing).ratio() >= char_threshold:
+            return True
+    return False
+
+
+def is_duplicate_question_stem(
+    candidate_text: str,
+    existing_stems: list[str],
+    threshold: float,
+) -> bool:
+    """Public helper checking a raw candidate stem against existing workspace stems."""
+    cand_norm = _normalize_stem_for_dedup(candidate_text)
+    existing_norms = [_normalize_stem_for_dedup(s) for s in existing_stems]
+    return _is_duplicate_stem(cand_norm, existing_norms, threshold=threshold)
+
+
+async def fetch_workspace_question_stems(
+    session: AsyncSession,
+    workspace_id: UUID,
+    *,
+    prioritize_node_id: UUID | None = None,
+    exclude_repeat: bool = True,
+) -> list[str]:
+    """Query distinct existing question stems across the entire workspace_id.
+
+    When prioritize_node_id is provided, that node's stems appear first so compact
+    prompt lists always retain local context before listing other nodes' stems.
+    """
+    stmt = (
+        select(DiagnosticQuestion.node_id, DiagnosticQuestion.question_text)
+        .where(DiagnosticQuestion.workspace_id == workspace_id)
+        .order_by(DiagnosticQuestion.created_at.desc())
+    )
+    if exclude_repeat:
+        stmt = stmt.where(DiagnosticQuestion.origin != "repeat")
+    rows = (await session.execute(stmt)).all()
+
+    seen_norms: set[str] = set()
+    prioritized: list[str] = []
+    others: list[str] = []
+    for row_node_id, raw_text in rows:
+        cleaned = " ".join((raw_text or "").strip().split())
+        if not cleaned:
+            continue
+        norm = _normalize_stem_for_dedup(cleaned)
+        if not norm or norm in seen_norms:
+            continue
+        seen_norms.add(norm)
+        if prioritize_node_id is not None and row_node_id == prioritize_node_id:
+            prioritized.append(cleaned)
+        else:
+            others.append(cleaned)
+    return [*prioritized, *others]
+
+
+def format_do_not_repeat_stems(stems: list[str], max_items: int) -> str:
+    """Format a compact bulleted list of existing workspace stems for LLM prompts."""
+    selected = [s.strip() for s in stems if s and s.strip()][: max(0, max_items)]
+    if not selected:
+        return "None yet."
+    return "\n".join(f"- {s}" for s in selected)
+
+
+def resolve_scoped_chunks_for_node(
+    target_node: ConceptNode,
+    all_workspace_chunks: list[SourceChunk] | None = None,
+    max_chunks: int = _MAX_SCOPED_CHUNKS_PER_NODE,
+) -> list[SourceChunk]:
+    """Return the most topic-relevant distinct chunks for target_node (never blind intro dump)."""
+    linked = sorted(list(target_node.source_chunks or []), key=lambda c: c.chunk_index)
+    pool = linked if linked else sorted(list(all_workspace_chunks or []), key=lambda c: c.chunk_index)
+    if not pool:
+        return []
+    if linked and len(linked) <= max_chunks:
+        total_ws = len(all_workspace_chunks or [])
+        if total_ws <= 2 or len(linked) < total_ws:
+            return linked
+
+    meta = target_node.metadata_json or {}
+    raw_tags = meta.get("tags")
+    tags_text = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, list) else ""
+    module_text = str(meta.get("module") or "").strip().casefold()
+    name_terms = set(
+        _WORD_RE.findall(
+            f"{target_node.name} {target_node.concept_key.replace('_', ' ')}".casefold()
+        )
+    ) - _STEM_STOPWORDS
+    detail_terms = (
+        set(_WORD_RE.findall(f"{target_node.description or ''} {tags_text}".casefold()))
+        - _STEM_STOPWORDS
+    )
+
+    scored: list[tuple[float, int, SourceChunk]] = []
+    for chunk in pool:
+        chunk_hint = (chunk.module_hint or "").strip().casefold()
+        chunk_terms = set(_WORD_RE.findall(f"{chunk_hint} {chunk.content_text}".casefold())) - _STEM_STOPWORDS
+        name_overlap = len(name_terms & chunk_terms)
+        detail_overlap = len(detail_terms & chunk_terms)
+        module_bonus = 0.0
+        if module_text and chunk_hint:
+            if module_text == chunk_hint or module_text in chunk_hint or chunk_hint in module_text:
+                module_bonus = 4.0
+            else:
+                mod_terms = set(_WORD_RE.findall(module_text)) - _STEM_STOPWORDS - _GENERIC_MODULE_WORDS
+                hint_terms = set(_WORD_RE.findall(chunk_hint)) - _STEM_STOPWORDS - _GENERIC_MODULE_WORDS
+                if mod_terms and hint_terms:
+                    module_bonus = 2.0 * len(mod_terms & hint_terms) / len(mod_terms | hint_terms)
+        score = (name_overlap * 3.0) + detail_overlap + module_bonus
+        scored.append((score, chunk.chunk_index, chunk))
+
+    has_positive = any(item[0] > 0 for item in scored)
+    if not has_positive:
+        return pool[:max_chunks]
+
+    # Prefer strictly higher-scoring chunks; break ties by later chunk_index to avoid intro piling
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    best_score = scored[0][0]
+    positive_chunks = [item[2] for item in scored if item[0] >= best_score * 0.5 and item[0] > 0][
+        :max_chunks
+    ]
+    return sorted(positive_chunks, key=lambda c: c.chunk_index)
 
 
 def format_source_chunks_for_prompt(chunks: list[SourceChunk]) -> str:
@@ -138,8 +375,11 @@ def _build_study_pack_context(
     requested_formats: list[str],
     settings: Settings,
     reference_style_summary: str | None = None,
+    difficulty_level: str | None = None,
+    do_not_repeat_stems: list[str] | None = None,
 ) -> dict[str, Any]:
     module_hint = str((target_node.metadata_json or {}).get("module") or "").strip()
+    resolved_level = (difficulty_level or settings.default_difficulty_level or "auto").strip().lower()
     return {
         "concept_key": target_node.concept_key,
         "concept_name": target_node.name,
@@ -147,7 +387,12 @@ def _build_study_pack_context(
         "module_hint": module_hint or "Course Syllabus",
         "prerequisite_context": _build_prerequisite_context(target_node, dag, node_by_key),
         "requested_formats": ", ".join(requested_formats),
+        "difficulty_level": resolved_level,
         "reference_style_summary": (reference_style_summary or "").strip() or "None provided.",
+        "do_not_repeat": format_do_not_repeat_stems(
+            do_not_repeat_stems or [],
+            settings.max_existing_questions_for_dedup,
+        ),
         "max_questions_safety_cap": settings.max_questions_per_concept_safety_cap,
         "mcq_option_count": settings.default_mcq_options_count,
         "source_chunks_text": format_source_chunks_for_prompt(chunks),
@@ -213,7 +458,12 @@ async def build_single_concept_study_pack(
             formats = list(settings.default_enabled_question_types)
         format_set = set(formats)
 
-        linked_chunks = list(target_node.source_chunks) or list(workspace.source_chunks)
+        linked_chunks = resolve_scoped_chunks_for_node(target_node, list(workspace.source_chunks))
+        workspace_stems = await fetch_workspace_question_stems(
+            session=session,
+            workspace_id=workspace.id,
+            prioritize_node_id=target_node.id,
+        )
         dag, node_by_key = _load_dag_from_workspace(workspace)
         prompt_context = _build_study_pack_context(
             target_node=target_node,
@@ -223,6 +473,8 @@ async def build_single_concept_study_pack(
             requested_formats=formats,
             settings=settings,
             reference_style_summary=workspace.reference_style_summary,
+            difficulty_level=workspace.difficulty_level,
+            do_not_repeat_stems=workspace_stems,
         )
 
         # Mark node as building & clear any stale pack_error before calling LLM
@@ -298,38 +550,68 @@ async def build_single_concept_study_pack(
 
         from app.services.diagnostic import deduplicate_required_keywords
 
-        inserted_count = 0
-        for q in filtered_questions:
-            clean_keywords = (
-                []
-                if q.question_type == "mcq"
-                else deduplicate_required_keywords(q.required_keywords)
+        save_lock = _get_workspace_save_lock(workspace.id)
+        async with save_lock:
+            latest_workspace_stems = await fetch_workspace_question_stems(
+                session=session,
+                workspace_id=workspace.id,
             )
-            session.add(
-                DiagnosticQuestion(
-                    workspace_id=workspace.id,
-                    node_id=target_node.id,
-                    user_id=user_id_str,
-                    question_type=q.question_type,
-                    question_text=q.question_text,
-                    options=q.options,
-                    correct_answer=q.correct_answer,
-                    accepted_answers=q.accepted_answers,
-                    required_keywords=clean_keywords,
-                    model_answer=q.model_answer,
-                    source_page_range=(
-                        None if is_syllabus_mode else (q.source_page_range or default_page_range)
-                    ),
-                    origin=origin,
-                    micro_explanation=q.micro_explanation,
-                )
-            )
-            inserted_count += 1
+            accepted_norms = [_normalize_stem_for_dedup(s) for s in latest_workspace_stems]
+            accepted_tokens = [_tokenize_stem_for_dedup(n) for n in accepted_norms]
 
-        target_node.pack_status = "ready"
-        _set_node_pack_error(target_node, None)
-        workspace.updated_at = utc_now()
-        await session.commit()
+            inserted_count = 0
+            skipped_duplicates = 0
+            for q in filtered_questions:
+                cand_norm = _normalize_stem_for_dedup(q.question_text)
+                if _is_duplicate_stem(
+                    cand_norm,
+                    accepted_norms,
+                    threshold=settings.question_dedup_threshold,
+                    existing_token_sets=accepted_tokens,
+                ):
+                    skipped_duplicates += 1
+                    continue
+                accepted_norms.append(cand_norm)
+                accepted_tokens.append(_tokenize_stem_for_dedup(cand_norm))
+
+                clean_keywords = (
+                    []
+                    if q.question_type == "mcq"
+                    else deduplicate_required_keywords(q.required_keywords)
+                )
+                session.add(
+                    DiagnosticQuestion(
+                        workspace_id=workspace.id,
+                        node_id=target_node.id,
+                        user_id=user_id_str,
+                        question_type=q.question_type,
+                        question_text=q.question_text,
+                        options=q.options,
+                        correct_answer=q.correct_answer,
+                        accepted_answers=q.accepted_answers,
+                        required_keywords=clean_keywords,
+                        model_answer=q.model_answer,
+                        source_page_range=(
+                            None if is_syllabus_mode else (q.source_page_range or default_page_range)
+                        ),
+                        origin=origin,
+                        micro_explanation=q.micro_explanation,
+                    )
+                )
+                inserted_count += 1
+
+            if skipped_duplicates > 0:
+                logger.info(
+                    "Study pack dedup skipped %d duplicate question(s) workspace=%s node=%s",
+                    skipped_duplicates,
+                    workspace.id,
+                    target_node.id,
+                )
+
+            target_node.pack_status = "ready"
+            _set_node_pack_error(target_node, None)
+            workspace.updated_at = utc_now()
+            await session.commit()
         return inserted_count
 
 
@@ -702,30 +984,6 @@ async def generate_format_questions_for_node(
     )
 
 
-def _normalize_stem_for_dedup(text: str) -> str:
-    """Normalize a question stem for deterministic duplicate comparison."""
-    cleaned = _STEM_CLEAN_RE.sub(" ", text.strip().casefold())
-    return " ".join(cleaned.split())
-
-
-def _is_duplicate_stem(
-    candidate_norm: str,
-    existing_norms: list[str],
-    threshold: float = _DUPLICATE_STEM_SIMILARITY_THRESHOLD,
-) -> bool:
-    """Return True if candidate matches or nearly duplicates any existing question stem."""
-    if not candidate_norm:
-        return True
-    for existing in existing_norms:
-        if not existing:
-            continue
-        if candidate_norm == existing:
-            return True
-        if SequenceMatcher(None, candidate_norm, existing).ratio() >= threshold:
-            return True
-    return False
-
-
 def _shuffle_mcq_options(
     options: list[str],
     correct_answer: str,
@@ -781,7 +1039,7 @@ async def generate_more_questions_for_node(
 
     source_mode = workspace.source_mode or "notes"
     is_syllabus_mode = source_mode == "syllabus"
-    linked_chunks = list(target_node.source_chunks) or list(workspace.source_chunks)
+    linked_chunks = resolve_scoped_chunks_for_node(target_node, list(workspace.source_chunks))
     if not is_syllabus_mode and not linked_chunks:
         raise EmptyGenerationError(
             "No saved PDF source chunks found for this workspace (legacy upload). "
@@ -794,29 +1052,17 @@ async def generate_more_questions_for_node(
         else (str(workspace.owner_id) if workspace.owner_id is not None else "canonical")
     )
 
-    existing_rows = list(
-        (
-            await session.execute(
-                select(DiagnosticQuestion.question_text)
-                .where(
-                    DiagnosticQuestion.workspace_id == workspace_id,
-                    DiagnosticQuestion.node_id == node_id,
-                    DiagnosticQuestion.user_id == user_id_str,
-                    DiagnosticQuestion.question_type == question_type,
-                )
-                .order_by(DiagnosticQuestion.created_at.desc())
-            )
-        )
-        .scalars()
-        .all()
+    existing_rows = await fetch_workspace_question_stems(
+        session=session,
+        workspace_id=workspace_id,
+        prioritize_node_id=node_id,
     )
 
     existing_norms = [_normalize_stem_for_dedup(text) for text in existing_rows]
-    prompt_existing_lines = existing_rows[: settings.max_existing_questions_for_dedup]
-    existing_questions_text = (
-        "\n".join(f"- {q.strip()}" for q in prompt_existing_lines if q.strip())
-        if prompt_existing_lines
-        else "None yet."
+    existing_tokens = [_tokenize_stem_for_dedup(norm) for norm in existing_norms]
+    existing_questions_text = format_do_not_repeat_stems(
+        existing_rows,
+        settings.max_existing_questions_for_dedup,
     )
 
     clean_focus = (focus_hint or "").strip()
@@ -825,6 +1071,9 @@ async def generate_more_questions_for_node(
 
     dag, node_by_key = _load_dag_from_workspace(workspace)
     module_hint = str((target_node.metadata_json or {}).get("module") or "").strip()
+    resolved_level = (
+        workspace.difficulty_level or settings.default_difficulty_level or "auto"
+    ).strip().lower()
 
     prompt_context: dict[str, Any] = {
         "module_hint": module_hint or "Course Syllabus",
@@ -836,10 +1085,12 @@ async def generate_more_questions_for_node(
         "requested_count": count,
         "mcq_option_count": settings.default_mcq_options_count,
         "source_mode": source_mode,
+        "difficulty_level": resolved_level,
         "reference_style_summary": (workspace.reference_style_summary or "").strip()
         or "None provided.",
         "focus_hint": clean_focus or "None provided.",
         "existing_questions": existing_questions_text,
+        "do_not_repeat": existing_questions_text,
         "source_chunks_text": format_source_chunks_for_prompt(linked_chunks),
     }
 
@@ -854,6 +1105,7 @@ async def generate_more_questions_for_node(
 
     default_page_range = None if is_syllabus_mode else _fallback_page_range(linked_chunks)
     accepted_norms = list(existing_norms)
+    accepted_tokens = list(existing_tokens)
     inserted_rows: list[DiagnosticQuestion] = []
     skipped_duplicates = 0
 
@@ -863,10 +1115,16 @@ async def generate_more_questions_for_node(
         if len(inserted_rows) >= count:
             break
         norm_stem = _normalize_stem_for_dedup(q.question_text)
-        if _is_duplicate_stem(norm_stem, accepted_norms):
+        if _is_duplicate_stem(
+            norm_stem,
+            accepted_norms,
+            threshold=settings.question_dedup_threshold,
+            existing_token_sets=accepted_tokens,
+        ):
             skipped_duplicates += 1
             continue
         accepted_norms.append(norm_stem)
+        accepted_tokens.append(_tokenize_stem_for_dedup(norm_stem))
 
         options = list(q.options or [])
         correct_answer = q.correct_answer

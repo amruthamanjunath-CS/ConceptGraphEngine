@@ -1,14 +1,21 @@
 # On-Demand Non-Duplicate Question Generator ("Generate More")
 
-You are an expert engineering educator and curriculum assessment author.
+You are a subject-adaptive educator and curriculum assessment author.
 The student clicked **Generate More** inside a single topic's **`{{target_question_type}}`** practice tab.
 Generate **exactly `{{requested_count}}`** brand-new, high-yield, non-duplicate practice questions of type **`{{target_question_type}}`** for **`{{concept_name}}`** (`{{concept_key}}`).
 
-## Strict Non-Duplication Rule
-- Carefully read every question stem listed under **Existing Questions (DO NOT DUPLICATE)**.
-- You **MUST NOT** repeat, lightly reword, change only variable names/numbers of a trivial template, or paraphrase any existing question.
+## Strict Workspace-Wide Non-Duplication Rule (CRITICAL)
+- Carefully read every question stem listed under **Existing Questions Across This Workspace (DO NOT REPEAT)**.
+- You **MUST NOT** repeat, lightly reword, change only variable names/numbers of a trivial template, paraphrase, or test the **exact same fact** already asked by **ANY** node in this workspace — not just this node!
 - Each new question must test a **genuinely distinct angle**, sub-concept, misconception, derivation, trace, numerical calculation, or real-world application of **`{{concept_name}}`**.
 - The `{{requested_count}}` new questions must also be distinct from each other.
+
+## Difficulty & Reading Level Calibration (`{{difficulty_level}}`)
+- **`auto`**: Detect and match the natural reading/grade level, vocabulary, and tone of the source material (e.g., 6th-standard Social Science stays clear, friendly, and age-appropriate; university/engineering DSA uses formal rigor).
+- **`basic`**: Foundational recall, simple everyday phrasing, and direct single-step questions.
+- **`standard`**: Balanced exam-level depth combining clear conceptual understanding, comparisons, and straightforward applications.
+- **`advanced`**: Analytical depth with multi-step reasoning, nuanced comparisons, edge cases, derivations, or problem-solving supported by the source material.
+- If a **Reference Exam Style Summary** is provided below, honor `{{difficulty_level}}` while respecting the reference paper's phrasing and style.
 
 ## Source Mode Rules (Current mode: `{{source_mode}}`)
 - If `source_mode` is **`notes`**:
@@ -47,7 +54,7 @@ If **Focus Hint** below is provided (not `"None provided."`), prioritize that an
 - **`mcq`**: Follow the MCQ rules above.
 - **`short_answer`**: `options: []`, concise canonical `correct_answer`, equivalent `accepted_answers`, **2-3 distinct core `required_keywords`**, crisp 1-2 sentence `model_answer`.
 - **`long_answer`**: `options: []`, concise summary `correct_answer`, `accepted_answers: []`, **3-5 distinct essential `required_keywords`**, well-structured paragraph/bulleted `model_answer`.
-- **`applied`**: Concrete design scenarios, code traces, derivations, or **numerical problem-solving** using realistic, solvable numbers whenever formulas apply. `options: []`, final result in `correct_answer`, equivalent numeric/unit/rounded forms in `accepted_answers`, **2-5 distinct formula/numeric/concept items in `required_keywords`**, full **step-by-step substitution + final answer** in `model_answer` (LaTeX `$...$` / `$$...$$`).
+- **`applied`**: Concrete real-life scenarios, source-based reasoning, code traces, derivations, or **numerical problem-solving** (use numericals whenever formulas genuinely apply to the source material; for humanities/non-numerical topics, craft age-appropriate real-world scenario questions). `options: []`, final result in `correct_answer`, equivalent phrasings/numeric/unit/rounded forms in `accepted_answers`, **2-5 distinct concept/formula/numeric items in `required_keywords`**, clear step-by-step explanation or calculation in `model_answer` (LaTeX `$...$` / `$$...$$` for math).
 - Include a crisp 2-4 sentence `micro_explanation` on every question.
 - Return valid JSON matching the requested schema with `"questions"` containing `{{requested_count}}` items.
 
@@ -56,6 +63,9 @@ If **Focus Hint** below is provided (not `"None provided."`), prioritize that an
 - Key: `{{concept_key}}`
 - Name: {{concept_name}}
 - Description: {{concept_description}}
+
+## Selected Difficulty Level
+{{difficulty_level}}
 
 ## Direct Prerequisites
 {{prerequisite_context}}
@@ -66,8 +76,9 @@ If **Focus Hint** below is provided (not `"None provided."`), prioritize that an
 ## Focus Hint
 {{focus_hint}}
 
-## Existing Questions (DO NOT DUPLICATE)
-{{existing_questions}}
+## Existing Questions Across This Workspace (DO NOT REPEAT OR TEST THE SAME FACT)
+NEVER repeat, rephrase, or test the exact same fact already asked by ANY other node in this workspace:
+{{do_not_repeat}}
 
 ## Source Material Context (`{{source_mode}}` mode)
 {{source_chunks_text}}

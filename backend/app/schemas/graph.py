@@ -6,7 +6,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.schemas.workspace import WorkspaceBKTSettings, WorkspaceSourceMode
+from app.schemas.workspace import (
+    WorkspaceBKTSettings,
+    WorkspaceDifficultyLevel,
+    WorkspaceSourceMode,
+)
 
 
 class ExtractedPdfPage(BaseModel):
@@ -128,6 +132,7 @@ class GraphResponse(BaseModel):
     ingest_progress: int = 100
     ingest_stage: str | None = None
     source_mode: WorkspaceSourceMode = "notes"
+    difficulty_level: WorkspaceDifficultyLevel = "auto"
     reference_filename: str | None = None
     reference_style_summary: str | None = None
     enabled_question_types: list[str] = Field(default_factory=list)

@@ -44,6 +44,7 @@ from app.schemas.reference_paper import (
     ReferenceQuestionSolveResponse,
 )
 from app.schemas.workspace import (
+    SUPPORTED_DIFFICULTY_LEVELS,
     WorkspaceBKTSettingsOverride,
     WorkspaceDeleteResponse,
     WorkspaceIngestResponse,
@@ -132,6 +133,21 @@ def _parse_question_types_json(raw: str | None) -> list[str] | None:
     return cleaned
 
 
+def _parse_difficulty_level(raw: str | None) -> str | None:
+    if raw is None or not raw.strip():
+        return None
+    norm = raw.strip().lower()
+    if norm not in SUPPORTED_DIFFICULTY_LEVELS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Unsupported difficulty_level: {raw}. "
+                f"Allowed: {list(SUPPORTED_DIFFICULTY_LEVELS)}."
+            ),
+        )
+    return norm
+
+
 @router.post(
     "/ingest",
     response_model=WorkspaceIngestResponse,
@@ -143,6 +159,7 @@ async def ingest_workspace_syllabus(
     file: UploadFile = File(...),
     reference_file: UploadFile | None = File(default=None),
     question_focus_hint: str | None = Form(default=None),
+    difficulty_level: str | None = Form(default=None),
     title: str | None = Form(default=None),
     settings_json: str | None = Form(default=None),
     question_types_json: str | None = Form(default=None),
@@ -189,6 +206,7 @@ async def ingest_workspace_syllabus(
             ) from exc
 
     enabled_formats = _parse_question_types_json(question_types_json)
+    parsed_difficulty_level = _parse_difficulty_level(difficulty_level)
     pdf_bytes = await file.read()
 
     try:
@@ -205,6 +223,7 @@ async def ingest_workspace_syllabus(
             reference_pdf_bytes=reference_pdf_bytes,
             reference_filename=reference_filename,
             question_focus_hint=question_focus_hint,
+            difficulty_level=parsed_difficulty_level,
         )
     except SyllabusExtractionError as exc:
         raise HTTPException(

@@ -49,10 +49,20 @@ class _DiagnosticFakeLLMProvider(LLMProvider):
             assert self._graph_payload is not None
             return response_model.model_validate(self._graph_payload.model_dump())
         if prompt_name == "generate_question":
+            call_num = len(self.question_calls) + 1
             self.question_calls.append({**context, "thinking_budget": thinking_budget})
+            distinct_templates = [
+                f"Define the core purpose of {context['concept_name']}.",
+                f"Why is {context['concept_name']} applied in practice?",
+                f"Which scenario illustrates {context['concept_name']} failing?",
+                f"Compare key trade-offs inside {context['concept_name']}.",
+            ]
+            q_text = distinct_templates[(call_num - 1) % len(distinct_templates)]
+            if call_num > len(distinct_templates):
+                q_text = f"Scenario {call_num}: evaluate {context['concept_name']}."
             payload = GeneratedQuestionPayload(
                 question_type=context["target_question_type"],
-                question_text=f"Check understanding of {context['concept_name']}",
+                question_text=q_text,
                 options=(
                     ["Alpha", "Beta", "Gamma", "Delta"]
                     if context["target_question_type"] == "mcq"

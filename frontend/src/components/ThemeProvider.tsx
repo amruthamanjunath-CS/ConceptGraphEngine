@@ -1,5 +1,6 @@
 "use client";
 
+import { GoogleOAuthProvider } from "@react-oauth/google";
 import { MotionConfig } from "framer-motion";
 import {
   createContext,
@@ -10,6 +11,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { getPublicGoogleClientId } from "@/lib/env";
 
 export type Theme = "light" | "dark";
 
@@ -72,10 +74,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     [theme, setTheme, toggleTheme]
   );
 
+  const googleClientId = getPublicGoogleClientId() ?? "";
+
   return (
-    <ThemeContext.Provider value={value}>
-      <MotionConfig reducedMotion="user">{children}</MotionConfig>
-    </ThemeContext.Provider>
+    <GoogleOAuthProvider clientId={googleClientId}>
+      <ThemeContext.Provider value={value}>
+        <MotionConfig reducedMotion="user">{children}</MotionConfig>
+      </ThemeContext.Provider>
+    </GoogleOAuthProvider>
   );
 }
 

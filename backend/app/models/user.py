@@ -12,12 +12,15 @@ if TYPE_CHECKING:
 
 
 class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """Stores registered user accounts with Argon2-hashed passwords."""
+    """Stores registered user accounts (local Argon2 password or OAuth provider)."""
 
     __tablename__ = "users"
 
     email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False, index=True)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
+    hashed_password: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    auth_provider: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="local", server_default="local"
+    )
 
     workspaces: Mapped[list["Workspace"]] = relationship(back_populates="owner")

@@ -14,12 +14,16 @@ import {
 } from "lucide-react";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import {
+  ALL_DIFFICULTY_LEVELS,
   ALL_QUESTION_TYPES,
+  DIFFICULTY_LEVEL_HINTS,
+  DIFFICULTY_LEVEL_LABELS,
   QUESTION_TYPE_LABELS,
   getWorkspaceIngestStatus,
   ingestSyllabus,
   type QuestionType,
   type WorkspaceBKTSettingsOverride,
+  type WorkspaceDifficultyLevel,
   type WorkspaceIngestResponse,
   type WorkspaceIngestStatusResponse,
 } from "@/lib/api";
@@ -321,6 +325,7 @@ export function UploadSyllabusModal({
   const [referenceFile, setReferenceFile] = useState<File | null>(null);
   const [questionFocusHint, setQuestionFocusHint] = useState("");
   const [title, setTitle] = useState("");
+  const [difficultyLevel, setDifficultyLevel] = useState<WorkspaceDifficultyLevel>("auto");
   const [selectedFormats, setSelectedFormats] = useState<QuestionType[]>([
     "mcq",
     "short_answer",
@@ -469,6 +474,7 @@ export function UploadSyllabusModal({
     setReferenceFile(null);
     setQuestionFocusHint("");
     setTitle("");
+    setDifficultyLevel("auto");
     setAdvancedForm(createDefaultAdvancedForm());
     setTouchedAdvanced(new Set());
     setShowAdvanced(false);
@@ -625,6 +631,7 @@ export function UploadSyllabusModal({
         file,
         referenceFile: referenceFile ?? undefined,
         questionFocusHint: questionFocusHint.trim() || undefined,
+        difficultyLevel,
         title: title.trim() || undefined,
         settingsOverride: Object.keys(override).length > 0 ? override : undefined,
         questionTypes: selectedFormats,
@@ -647,6 +654,7 @@ export function UploadSyllabusModal({
         ingest_progress: created.ingest_progress,
         ingest_stage: created.ingest_stage ?? "Extracting concept graph",
         ingest_error: null,
+        difficulty_level: created.difficulty_level ?? difficultyLevel,
         enabled_question_types: created.enabled_question_types,
         node_count: created.node_count,
         edge_count: created.edge_count,
@@ -937,6 +945,47 @@ export function UploadSyllabusModal({
                   </div>
                   <p className="text-[11px] text-muted">
                     Unchecked formats can still be created anytime from your uploaded PDF.
+                  </p>
+                </div>
+
+                {/* Difficulty Level Pill Selector */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium uppercase tracking-wider text-muted">
+                      Level
+                    </span>
+                    <span className="text-[11px] text-muted">
+                      Matches your source PDF depth
+                    </span>
+                  </div>
+                  <div
+                    className="grid grid-cols-4 gap-1.5 rounded-xl border border-border-subtle bg-subtle p-1"
+                    role="group"
+                    aria-label="Difficulty level"
+                  >
+                    {ALL_DIFFICULTY_LEVELS.map((level) => {
+                      const active = difficultyLevel === level;
+                      return (
+                        <motion.button
+                          key={level}
+                          type="button"
+                          whileTap={buttonTap}
+                          disabled={submitting}
+                          onClick={() => setDifficultyLevel(level)}
+                          aria-pressed={active}
+                          className={`rounded-lg px-2 py-1.5 text-center text-xs font-medium transition ${
+                            active
+                              ? "border border-accent-border bg-accent-soft text-accent-text shadow-xs"
+                              : "border border-transparent text-secondary hover:bg-hover hover:text-primary"
+                          }`}
+                        >
+                          {DIFFICULTY_LEVEL_LABELS[level]}
+                        </motion.button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-muted">
+                    {DIFFICULTY_LEVEL_HINTS[difficultyLevel]}
                   </p>
                 </div>
 

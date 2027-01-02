@@ -5,6 +5,7 @@ export interface AuthUser {
   id: string;
   email: string;
   full_name: string;
+  auth_provider?: "local" | "google" | string;
   created_at: string;
 }
 
@@ -26,6 +27,11 @@ export interface LoginPayload {
   password: string;
 }
 
+export interface DeleteAccountPayload {
+  password?: string;
+  confirm_email?: string;
+}
+
 export interface DeleteAccountResponse {
   deleted: boolean;
   deleted_workspace_count: number;
@@ -43,6 +49,7 @@ export type WorkspaceBKTSettingsOverride = Partial<WorkspaceBKTSettings>;
 
 export interface WorkspaceSettingsUpdateRequest extends WorkspaceBKTSettingsOverride {
   is_public?: boolean;
+  difficulty_level?: WorkspaceDifficultyLevel;
 }
 
 export interface RemovedEdgeInfo {
@@ -55,6 +62,29 @@ export interface RemovedEdgeInfo {
 export type QuestionType = "mcq" | "short_answer" | "long_answer" | "applied";
 
 export type WorkspaceSourceMode = "notes" | "syllabus";
+
+export type WorkspaceDifficultyLevel = "auto" | "basic" | "standard" | "advanced";
+
+export const ALL_DIFFICULTY_LEVELS: WorkspaceDifficultyLevel[] = [
+  "auto",
+  "basic",
+  "standard",
+  "advanced",
+];
+
+export const DIFFICULTY_LEVEL_LABELS: Record<WorkspaceDifficultyLevel, string> = {
+  auto: "Auto",
+  basic: "Basic",
+  standard: "Standard",
+  advanced: "Advanced",
+};
+
+export const DIFFICULTY_LEVEL_HINTS: Record<WorkspaceDifficultyLevel, string> = {
+  auto: "Detects your PDF's natural grade and reading level automatically.",
+  basic: "Clear, friendly recall questions and foundational definitions.",
+  standard: "Balanced exam-level concepts, comparisons, and applications.",
+  advanced: "Deeper analytical reasoning, multi-step problems, and nuance.",
+};
 
 export const QUESTION_TYPE_LABELS: Record<QuestionType, string> = {
   mcq: "MCQ",
@@ -88,6 +118,7 @@ export interface WorkspaceIngestResponse {
   ingest_progress: number;
   ingest_stage?: string | null;
   source_mode?: WorkspaceSourceMode;
+  difficulty_level?: WorkspaceDifficultyLevel;
   reference_filename?: string | null;
   reference_style_summary?: string | null;
   enabled_question_types: QuestionType[];
@@ -116,6 +147,7 @@ export interface WorkspaceIngestStatusResponse {
   ingest_stage: string | null;
   ingest_error: string | null;
   source_mode?: WorkspaceSourceMode;
+  difficulty_level?: WorkspaceDifficultyLevel;
   reference_filename?: string | null;
   reference_style_summary?: string | null;
   enabled_question_types: QuestionType[];
@@ -198,6 +230,7 @@ export interface WorkspaceGraphResponse {
   ingest_progress?: number;
   ingest_stage?: string | null;
   source_mode?: WorkspaceSourceMode;
+  difficulty_level?: WorkspaceDifficultyLevel;
   reference_filename?: string | null;
   reference_style_summary?: string | null;
   enabled_question_types?: QuestionType[];
@@ -217,6 +250,7 @@ export interface WorkspaceSummary {
   ingest_status?: string;
   ingest_progress?: number;
   source_mode?: WorkspaceSourceMode;
+  difficulty_level?: WorkspaceDifficultyLevel;
   reference_filename?: string | null;
   reference_style_summary?: string | null;
   enabled_question_types?: QuestionType[];
@@ -235,6 +269,7 @@ export interface PublicWorkspaceSummary {
   workspace_id: string;
   title: string;
   source_mode?: WorkspaceSourceMode;
+  difficulty_level?: WorkspaceDifficultyLevel;
   node_count: number;
   edge_count: number;
   cached_question_count: number;
@@ -268,6 +303,7 @@ export interface WorkspaceMasteryResponse {
 export interface WorkspaceSettingsUpdateResponse {
   workspace_id: string;
   is_public: boolean;
+  difficulty_level?: WorkspaceDifficultyLevel;
   settings: WorkspaceBKTSettings;
   updated_at: string;
 }
@@ -511,6 +547,21 @@ export async function loginUser(payload: LoginPayload): Promise<AuthTokenRespons
   );
 }
 
+export async function googleLogin(
+  credential: string
+): Promise<AuthTokenResponse> {
+  const baseUrl = getPublicApiUrl();
+  return requestJson<AuthTokenResponse>(
+    `${baseUrl}/api/auth/google`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ credential }),
+    },
+    { auth: false }
+  );
+}
+
 export async function getCurrentUser(): Promise<AuthUser> {
   const baseUrl = getPublicApiUrl();
   return requestJson<AuthUser>(`${baseUrl}/api/auth/me`, {
@@ -520,13 +571,13 @@ export async function getCurrentUser(): Promise<AuthUser> {
 }
 
 export async function deleteAccount(
-  password: string
+  payload: DeleteAccountPayload
 ): Promise<DeleteAccountResponse> {
   const baseUrl = getPublicApiUrl();
   return requestJson<DeleteAccountResponse>(`${baseUrl}/api/auth/me`, {
     method: "DELETE",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -542,6 +593,7 @@ export async function ingestSyllabus(params: {
   file: File;
   referenceFile?: File | null;
   questionFocusHint?: string;
+  difficultyLevel?: WorkspaceDifficultyLevel;
   title?: string;
   settingsOverride?: WorkspaceBKTSettingsOverride;
   questionTypes?: QuestionType[];
@@ -554,6 +606,9 @@ export async function ingestSyllabus(params: {
   }
   if (params.questionFocusHint && params.questionFocusHint.trim()) {
     formData.append("question_focus_hint", params.questionFocusHint.trim());
+  }
+  if (params.difficultyLevel) {
+    formData.append("difficulty_level", params.difficultyLevel);
   }
   if (params.title && params.title.trim()) {
     formData.append("title", params.title.trim());

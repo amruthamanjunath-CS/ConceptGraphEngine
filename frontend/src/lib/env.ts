@@ -12,3 +12,11 @@ export function getPublicApiUrl(): string {
   }
   return raw.replace(/\/+$/, "");
 }
+
+export function getPublicGoogleClientId(): string | null {
+  const raw = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
+  if (!raw || !raw.trim()) {
+    return null;
+  }
+  return raw.trim();
+}

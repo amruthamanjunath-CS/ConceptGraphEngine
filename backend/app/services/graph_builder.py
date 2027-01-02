@@ -46,9 +46,11 @@ from app.schemas.workspace import (
     PublicWorkspaceSummary,
     ReferencePaperStylePayload,
     RemovedEdgeInfo,
+    SUPPORTED_DIFFICULTY_LEVELS,
     WorkspaceBKTSettings,
     WorkspaceBKTSettingsOverride,
     WorkspaceDeleteResponse,
+    WorkspaceDifficultyLevel,
     WorkspaceIngestResponse,
     WorkspaceIngestStatusResponse,
     WorkspaceListResponse,
@@ -79,6 +81,25 @@ _LIST_LINE_PATTERN = re.compile(
     r"^(?:[-*•◦▪‣]\s+|\d+[.)]\s+|[a-zA-Z][.)]\s+|[ivxlcdmIVXLCDM]+[.)]\s+)"
 )
 _WORD_PATTERN = re.compile(r"[a-z0-9]{3,}")
+_SCORING_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "and",
+        "are",
+        "but",
+        "for",
+        "from",
+        "into",
+        "not",
+        "that",
+        "the",
+        "their",
+        "this",
+        "with",
+    }
+)
+_GENERIC_MODULE_WORDS: frozenset[str] = frozenset(
+    {"chapter", "module", "unit", "section", "part", "week", "lesson", "topic"}
+)
 _USABLE_WORD_PATTERN = re.compile(r"[A-Za-z0-9]{2,}")
 
 
@@ -850,12 +871,73 @@ async def _extract_graph_with_timeout_retry(
     raise AssertionError("Unreachable: loop always returns or raises.")
 
 
+def _normalize_difficulty_level(
+    difficulty_level: str | None,
+    settings: Settings,
+) -> WorkspaceDifficultyLevel:
+    raw = (difficulty_level or settings.default_difficulty_level or "auto").strip().lower()
+    if raw in SUPPORTED_DIFFICULTY_LEVELS:
+        return raw  # type: ignore[return-value]
+    return settings.default_difficulty_level
+
+
+def _score_chunk_for_node_terms(
+    chunk: SourceChunk,
+    name_terms: set[str],
+    detail_terms: set[str],
+    module_text: str,
+) -> tuple[float, int]:
+    """Return (weighted_relevance_score, name_term_overlap) for a chunk against a concept node."""
+    chunk_hint = (chunk.module_hint or "").strip().casefold()
+    chunk_terms = (
+        set(_WORD_PATTERN.findall(f"{chunk_hint} {chunk.content_text}".casefold()))
+        - _SCORING_STOPWORDS
+    )
+    name_overlap = len(name_terms & chunk_terms)
+    detail_overlap = len(detail_terms & chunk_terms)
+    module_bonus = 0.0
+    if module_text and chunk_hint:
+        if module_text == chunk_hint or module_text in chunk_hint or chunk_hint in module_text:
+            module_bonus = 4.0
+        else:
+            mod_terms = (
+                set(_WORD_PATTERN.findall(module_text)) - _SCORING_STOPWORDS - _GENERIC_MODULE_WORDS
+            )
+            hint_terms = (
+                set(_WORD_PATTERN.findall(chunk_hint)) - _SCORING_STOPWORDS - _GENERIC_MODULE_WORDS
+            )
+            if mod_terms and hint_terms:
+                module_bonus = 2.0 * len(mod_terms & hint_terms) / len(mod_terms | hint_terms)
+    return (name_overlap * 3.0) + detail_overlap + module_bonus, name_overlap
+
+
+def _node_scoring_terms(node_payload: ConceptNodePayload) -> tuple[set[str], set[str], str]:
+    name_terms = (
+        set(
+            _WORD_PATTERN.findall(
+                f"{node_payload.name} {node_payload.concept_key.replace('_', ' ')}".casefold()
+            )
+        )
+        - _SCORING_STOPWORDS
+    )
+    detail_terms = (
+        set(
+            _WORD_PATTERN.findall(
+                f"{node_payload.description} {' '.join(node_payload.tags)}".casefold()
+            )
+        )
+        - _SCORING_STOPWORDS
+    )
+    module_text = (node_payload.module_hint or "").strip().casefold()
+    return name_terms, detail_terms, module_text
+
+
 def _select_chunks_for_node(
     node_payload: ConceptNodePayload,
     chunk_by_index: dict[int, SourceChunk],
     all_chunks: list[SourceChunk],
 ) -> list[SourceChunk]:
-    """Resolve LLM chunk indices to SourceChunk rows, falling back to lexical overlap."""
+    """Resolve LLM chunk indices to distinct topic-scoped SourceChunk rows."""
     chosen: list[SourceChunk] = []
     seen_ids: set[UUID] = set()
     for idx in node_payload.source_chunk_indices:
@@ -864,31 +946,113 @@ def _select_chunks_for_node(
             seen_ids.add(chunk.id)
             chosen.append(chunk)
 
+    name_terms, detail_terms, module_text = _node_scoring_terms(node_payload)
+
     if chosen:
-        return chosen
+        if len(chosen) > 1 and (name_terms or detail_terms or module_text):
+            scored_chosen = [
+                (
+                    _score_chunk_for_node_terms(ch, name_terms, detail_terms, module_text)[0],
+                    ch,
+                )
+                for ch in chosen
+            ]
+            relevant = [ch for score, ch in scored_chosen if score > 0]
+            if relevant:
+                chosen = relevant
+        return sorted(chosen, key=lambda c: c.chunk_index)
+
     if not all_chunks:
         return []
     if len(all_chunks) <= 2:
         return list(all_chunks)
 
-    # Deterministic lexical overlap fallback
-    query_terms = set(
-        _WORD_PATTERN.findall(
-            f"{node_payload.name} {node_payload.concept_key.replace('_', ' ')} "
-            f"{node_payload.description} {' '.join(node_payload.tags)}".casefold()
-        )
-    )
-    if not query_terms:
+    if not (name_terms or detail_terms or module_text):
         return [all_chunks[0]]
 
-    scored: list[tuple[int, int, SourceChunk]] = []
+    scored: list[tuple[float, int, SourceChunk]] = []
     for chunk in all_chunks:
-        chunk_terms = set(_WORD_PATTERN.findall(chunk.content_text.casefold()))
-        overlap = len(query_terms & chunk_terms)
-        scored.append((overlap, -chunk.chunk_index, chunk))
-    scored.sort(reverse=True)
+        score, _ = _score_chunk_for_node_terms(chunk, name_terms, detail_terms, module_text)
+        # On exact tie, prefer later chunk over chunk 0 so unrelated topics don't pile on intro
+        scored.append((score, chunk.chunk_index, chunk))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     top_matches = [item[2] for item in scored if item[0] > 0][:3]
-    return top_matches if top_matches else [all_chunks[0]]
+    if not top_matches:
+        return [all_chunks[0]]
+    return sorted(top_matches, key=lambda c: c.chunk_index)
+
+
+def _rescope_overused_intro_chunks(
+    dag_payload: SyllabusGraphPayload,
+    key_to_node: dict[str, ConceptNode],
+    all_chunks: list[SourceChunk],
+) -> None:
+    """Prevent multiple nodes from lazily collapsing onto intro chunk 0 when better chunks exist."""
+    if len(all_chunks) < 3 or len(key_to_node) < 2:
+        return
+
+    chunk_zero = min(all_chunks, key=lambda c: c.chunk_index)
+    nodes_with_zero = [
+        node
+        for node in key_to_node.values()
+        if any(ch.id == chunk_zero.id for ch in node.source_chunks)
+    ]
+    if len(nodes_with_zero) < 2:
+        return
+
+    payload_by_key = {np.concept_key: np for np in dag_payload.nodes}
+    non_zero_chunks = [ch for ch in all_chunks if ch.id != chunk_zero.id]
+
+    for node in nodes_with_zero:
+        payload = payload_by_key.get(node.concept_key)
+        if payload is None:
+            continue
+        name_terms, detail_terms, module_text = _node_scoring_terms(payload)
+        if not (name_terms or detail_terms or module_text):
+            continue
+
+        zero_score, zero_name_ov = _score_chunk_for_node_terms(
+            chunk_zero, name_terms, detail_terms, module_text
+        )
+        ranked_others = sorted(
+            [
+                (
+                    _score_chunk_for_node_terms(ch, name_terms, detail_terms, module_text),
+                    ch.chunk_index,
+                    ch,
+                )
+                for ch in non_zero_chunks
+            ],
+            key=lambda item: (item[0][0], item[0][1], item[1]),
+            reverse=True,
+        )
+        if not ranked_others:
+            continue
+        best_score, best_name_ov = ranked_others[0][0]
+        if len(node.source_chunks) == 1 and best_score > zero_score:
+            min_keep_score = best_score * 0.5
+            node.source_chunks = sorted(
+                [item[2] for item in ranked_others if item[0][0] >= min_keep_score and item[0][0] > 0][:2],
+                key=lambda c: c.chunk_index,
+            )
+            logger.info(
+                "Re-scoped node=%s away from intro chunk_index=%d to %s",
+                node.concept_key,
+                chunk_zero.chunk_index,
+                [c.chunk_index for c in node.source_chunks],
+            )
+        elif (
+            len(node.source_chunks) > 1
+            and zero_name_ov == 0
+            and best_name_ov > 0
+            and any(ch.id != chunk_zero.id for ch in node.source_chunks)
+        ):
+            node.source_chunks = [ch for ch in node.source_chunks if ch.id != chunk_zero.id]
+            logger.info(
+                "Pruned weak intro chunk_index=%d from node=%s",
+                chunk_zero.chunk_index,
+                node.concept_key,
+            )
 
 
 def ensure_all_chunks_mapped(
@@ -1166,6 +1330,7 @@ async def _clone_canonical_workspace(
     title_override: str | None,
     bkt_settings: WorkspaceBKTSettings,
     enabled_formats: list[str],
+    difficulty_level: WorkspaceDifficultyLevel = "auto",
     reference_filename: str | None = None,
     reference_style_summary: str | None = None,
 ) -> WorkspaceIngestResponse:
@@ -1182,6 +1347,7 @@ async def _clone_canonical_workspace(
         ingest_progress=100,
         ingest_stage="Reused canonical roadmap",
         source_mode=source.source_mode or "notes",
+        difficulty_level=difficulty_level or source.difficulty_level or "auto",
         reference_filename=reference_filename,
         reference_style_summary=reference_style_summary,
         enabled_question_types=list(source.enabled_question_types or enabled_formats),
@@ -1293,6 +1459,7 @@ async def _clone_canonical_workspace(
         ingest_progress=new_ws.ingest_progress,
         ingest_stage=new_ws.ingest_stage,
         source_mode=new_ws.source_mode or "notes",  # type: ignore[arg-type]
+        difficulty_level=new_ws.difficulty_level or "auto",  # type: ignore[arg-type]
         reference_filename=new_ws.reference_filename,
         reference_style_summary=new_ws.reference_style_summary,
         enabled_question_types=list(new_ws.enabled_question_types or []),
@@ -1318,6 +1485,7 @@ async def prepare_async_ingest(
     reference_pdf_bytes: bytes | None = None,
     reference_filename: str | None = None,
     question_focus_hint: str | None = None,
+    difficulty_level: str | None = None,
 ) -> tuple[WorkspaceIngestResponse, bool]:
     """Check SHA-256 dedup or create a processing workspace with source_chunks.
 
@@ -1332,6 +1500,7 @@ async def prepare_async_ingest(
         else WorkspaceBKTSettings.from_app_settings(settings)
     )
     formats = _normalize_enabled_formats(enabled_question_types, settings)
+    resolved_difficulty = _normalize_difficulty_level(difficulty_level, settings)
 
     # Only extract/analyze optional reference PYQ or focus hint when provided.
     ref_filename_resolved: str | None = None
@@ -1368,27 +1537,34 @@ async def prepare_async_ingest(
     )
     if existing_ws is not None:
         if is_same_owner:
+            dirty_existing = False
             if has_reference_input:
                 if ref_filename_resolved is not None:
                     existing_ws.reference_filename = ref_filename_resolved
+                    dirty_existing = True
                 if ref_summary_resolved is not None:
                     existing_ws.reference_style_summary = ref_summary_resolved
+                    dirty_existing = True
+            if difficulty_level is not None and resolved_difficulty != (existing_ws.difficulty_level or "auto"):
+                existing_ws.difficulty_level = resolved_difficulty
+                dirty_existing = True
+            if dirty_existing:
                 existing_ws.updated_at = utc_now()
                 await session.commit()
                 await session.refresh(existing_ws)
-                if reference_pdf_bytes and ref_filename_resolved:
-                    from app.services.reference_paper import extract_and_store_reference_questions
+            if has_reference_input and reference_pdf_bytes and ref_filename_resolved:
+                from app.services.reference_paper import extract_and_store_reference_questions
 
-                    await extract_and_store_reference_questions(
-                        session=session,
-                        settings=settings,
-                        llm_provider=llm_provider,
-                        workspace_id=existing_ws.id,
-                        reference_pdf_bytes=reference_pdf_bytes,
-                        reference_filename=ref_filename_resolved,
-                        raw_reference_text=ref_extracted_text,
-                        replace_existing=True,
-                    )
+                await extract_and_store_reference_questions(
+                    session=session,
+                    settings=settings,
+                    llm_provider=llm_provider,
+                    workspace_id=existing_ws.id,
+                    reference_pdf_bytes=reference_pdf_bytes,
+                    reference_filename=ref_filename_resolved,
+                    raw_reference_text=ref_extracted_text,
+                    replace_existing=True,
+                )
             return (
                 WorkspaceIngestResponse(
                     workspace_id=existing_ws.id,
@@ -1401,6 +1577,7 @@ async def prepare_async_ingest(
                     ingest_progress=existing_ws.ingest_progress,
                     ingest_stage=existing_ws.ingest_stage or "Reused existing workspace",
                     source_mode=existing_ws.source_mode or "notes",  # type: ignore[arg-type]
+                    difficulty_level=existing_ws.difficulty_level or "auto",  # type: ignore[arg-type]
                     reference_filename=existing_ws.reference_filename,
                     reference_style_summary=existing_ws.reference_style_summary,
                     enabled_question_types=list(existing_ws.enabled_question_types or formats),
@@ -1421,6 +1598,7 @@ async def prepare_async_ingest(
             title_override=title_override,
             bkt_settings=bkt_settings,
             enabled_formats=formats,
+            difficulty_level=resolved_difficulty,
             reference_filename=ref_filename_resolved,
             reference_style_summary=ref_summary_resolved,
         )
@@ -1462,6 +1640,7 @@ async def prepare_async_ingest(
         ingest_stage="Extracting concept graph",
         ingest_error=None,
         source_mode=source_mode,
+        difficulty_level=resolved_difficulty,
         reference_filename=ref_filename_resolved,
         reference_style_summary=ref_summary_resolved,
         enabled_question_types=formats,
@@ -1520,6 +1699,7 @@ async def prepare_async_ingest(
             ingest_progress=10,
             ingest_stage="Extracting concept graph",
             source_mode=source_mode,
+            difficulty_level=resolved_difficulty,
             reference_filename=workspace.reference_filename,
             reference_style_summary=workspace.reference_style_summary,
             enabled_question_types=formats,
@@ -1623,6 +1803,11 @@ async def run_async_ingest_pipeline(
                 session.add(node)
                 key_to_node[node_payload.concept_key] = node
 
+            _rescope_overused_intro_chunks(
+                dag_payload=dag_payload,
+                key_to_node=key_to_node,
+                all_chunks=chunks,
+            )
             ensure_all_chunks_mapped(
                 workspace_id=workspace.id,
                 chunks=chunks,
@@ -1688,6 +1873,7 @@ async def ingest_syllabus(
     reference_pdf_bytes: bytes | None = None,
     reference_filename: str | None = None,
     question_focus_hint: str | None = None,
+    difficulty_level: str | None = None,
 ) -> WorkspaceIngestResponse:
     """Synchronous syllabus ingest helper (extract chunks, DAG with temp=0.0, persist)."""
     extracted_chunks, page_count, _used_vision = await extract_source_chunks_with_fallback(
@@ -1733,6 +1919,7 @@ async def ingest_syllabus(
         else WorkspaceBKTSettings.from_app_settings(settings)
     )
     formats = _normalize_enabled_formats(enabled_question_types, settings)
+    resolved_difficulty = _normalize_difficulty_level(difficulty_level, settings)
 
     workspace = Workspace(
         owner_id=owner_id,
@@ -1743,6 +1930,7 @@ async def ingest_syllabus(
         ingest_progress=100,
         ingest_stage="Completed",
         source_mode=source_mode,
+        difficulty_level=resolved_difficulty,
         reference_filename=ref_filename_resolved,
         reference_style_summary=ref_summary_resolved,
         enabled_question_types=formats,
@@ -1803,6 +1991,11 @@ async def ingest_syllabus(
         session.add(node)
         key_to_node[node_payload.concept_key] = node
 
+    _rescope_overused_intro_chunks(
+        dag_payload=dag_payload,
+        key_to_node=key_to_node,
+        all_chunks=chunk_rows,
+    )
     ensure_all_chunks_mapped(
         workspace_id=workspace.id,
         chunks=chunk_rows,
@@ -1835,6 +2028,7 @@ async def ingest_syllabus(
         ingest_progress=workspace.ingest_progress,
         ingest_stage=workspace.ingest_stage,
         source_mode=workspace.source_mode or "notes",  # type: ignore[arg-type]
+        difficulty_level=workspace.difficulty_level or "auto",  # type: ignore[arg-type]
         reference_filename=workspace.reference_filename,
         reference_style_summary=workspace.reference_style_summary,
         enabled_question_types=formats,
@@ -1926,6 +2120,7 @@ async def get_workspace_ingest_status(
         ingest_stage=workspace.ingest_stage,
         ingest_error=workspace.ingest_error,
         source_mode=workspace.source_mode or "notes",  # type: ignore[arg-type]
+        difficulty_level=workspace.difficulty_level or "auto",  # type: ignore[arg-type]
         reference_filename=workspace.reference_filename,
         reference_style_summary=workspace.reference_style_summary,
         enabled_question_types=list(workspace.enabled_question_types or []),
@@ -1995,6 +2190,7 @@ def _serialize_graph_response(
         ingest_progress=workspace.ingest_progress,
         ingest_stage=workspace.ingest_stage,
         source_mode=workspace.source_mode or "notes",  # type: ignore[arg-type]
+        difficulty_level=workspace.difficulty_level or "auto",  # type: ignore[arg-type]
         reference_filename=None if hide_filename else workspace.reference_filename,
         reference_style_summary=None if hide_filename else workspace.reference_style_summary,
         enabled_question_types=list(workspace.enabled_question_types or []),
@@ -2073,6 +2269,7 @@ async def list_workspaces(
                 ingest_status=ws.ingest_status,
                 ingest_progress=ws.ingest_progress,
                 source_mode=ws.source_mode or "notes",  # type: ignore[arg-type]
+                difficulty_level=ws.difficulty_level or "auto",  # type: ignore[arg-type]
                 reference_filename=ws.reference_filename,
                 reference_style_summary=ws.reference_style_summary,
                 enabled_question_types=list(ws.enabled_question_types or []),
@@ -2121,6 +2318,7 @@ async def list_public_workspaces(
                 workspace_id=ws.id,
                 title=ws.title,
                 source_mode=ws.source_mode or "notes",  # type: ignore[arg-type]
+                difficulty_level=ws.difficulty_level or "auto",  # type: ignore[arg-type]
                 node_count=len(ws.concept_nodes),
                 edge_count=len(ws.prerequisite_edges),
                 cached_question_count=counts_by_ws.get(ws.id, 0),
@@ -2305,6 +2503,7 @@ async def update_workspace_settings(
     current = resolve_workspace_bkt_settings(workspace)
     updates = overrides.model_dump(exclude_none=True)
     is_public_update = updates.pop("is_public", None)
+    difficulty_level_update = updates.pop("difficulty_level", None)
     updated = current.model_copy(update=updates)
 
     if workspace.bkt_settings_row is None:
@@ -2325,6 +2524,8 @@ async def update_workspace_settings(
 
     if is_public_update is not None:
         workspace.is_public = bool(is_public_update)
+    if difficulty_level_update is not None:
+        workspace.difficulty_level = str(difficulty_level_update)
 
     workspace.settings = updated.model_dump()
     workspace.updated_at = utc_now()
@@ -2335,6 +2536,7 @@ async def update_workspace_settings(
     return WorkspaceSettingsUpdateResponse(
         workspace_id=workspace.id,
         is_public=workspace.is_public,
+        difficulty_level=workspace.difficulty_level or "auto",  # type: ignore[arg-type]
         settings=updated,
         updated_at=workspace.updated_at,
     )

@@ -37,7 +37,13 @@ from app.schemas.diagnostic import (
 )
 from app.schemas.workspace import WorkspaceBKTSettings
 from app.services.graph_builder import WorkspaceNotFoundError, resolve_workspace_bkt_settings
-from app.services.study_pack import format_source_chunks_for_prompt
+from app.services.study_pack import (
+    fetch_workspace_question_stems,
+    format_do_not_repeat_stems,
+    format_source_chunks_for_prompt,
+    is_duplicate_question_stem,
+    resolve_scoped_chunks_for_node,
+)
 
 GENERATE_QUESTION_PROMPT_NAME = "generate_question"
 GENERATE_REMEDIATION_PROMPT_NAME = "generate_remediation_question"
@@ -714,6 +720,9 @@ def _build_question_prompt_context(
     root_gap_context: str,
     settings: Settings,
     fallback_chunks: list | None = None,
+    difficulty_level: str | None = None,
+    reference_style_summary: str | None = None,
+    do_not_repeat_stems: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build the prompt template context for generating a concept diagnostic question."""
     prereq_keys = sorted(dag.predecessors(target_node.concept_key))
@@ -726,7 +735,8 @@ def _build_question_prompt_context(
     else:
         prerequisite_context = "None (foundational root concept)."
 
-    chunks = list(target_node.source_chunks or []) or list(fallback_chunks or [])
+    chunks = resolve_scoped_chunks_for_node(target_node, list(fallback_chunks or []))
+    resolved_level = (difficulty_level or settings.default_difficulty_level or "auto").strip().lower()
     return {
         "concept_key": target_node.concept_key,
         "concept_name": target_node.name,
@@ -734,6 +744,12 @@ def _build_question_prompt_context(
         "prerequisite_context": prerequisite_context,
         "target_question_type": target_q_type,
         "mcq_option_count": settings.default_mcq_options_count,
+        "difficulty_level": resolved_level,
+        "reference_style_summary": (reference_style_summary or "").strip() or "None provided.",
+        "do_not_repeat": format_do_not_repeat_stems(
+            do_not_repeat_stems or [],
+            settings.max_existing_questions_for_dedup,
+        ),
         "root_gap_context": root_gap_context,
         "source_chunks_text": format_source_chunks_for_prompt(chunks),
     }
@@ -966,27 +982,23 @@ async def generate_remediation_question_task(
             if target_node is None:
                 return
 
-            prev_rows = list(
-                (
-                    await bg_session.execute(
-                        select(DiagnosticQuestion.question_text)
-                        .where(
-                            DiagnosticQuestion.workspace_id == workspace_id,
-                            DiagnosticQuestion.node_id == node_id,
-                            DiagnosticQuestion.user_id == user_id,
-                            DiagnosticQuestion.question_type == question_type,
-                        )
-                        .order_by(DiagnosticQuestion.created_at.desc())
-                        .limit(settings.remediation_max_previous_questions)
-                    )
-                )
-                .scalars()
-                .all()
+            workspace_stems = await fetch_workspace_question_stems(
+                session=bg_session,
+                workspace_id=workspace_id,
+                prioritize_node_id=node_id,
             )
-            previous_questions = (
-                "\n".join(f"- {q}" for q in prev_rows) if prev_rows else "None."
+            previous_questions = format_do_not_repeat_stems(
+                workspace_stems,
+                settings.remediation_max_previous_questions,
             )
-            chunks = list(target_node.source_chunks or []) or list(workspace.source_chunks or [])
+            do_not_repeat_text = format_do_not_repeat_stems(
+                workspace_stems,
+                settings.max_existing_questions_for_dedup,
+            )
+            chunks = resolve_scoped_chunks_for_node(target_node, list(workspace.source_chunks or []))
+            resolved_level = (
+                workspace.difficulty_level or settings.default_difficulty_level or "auto"
+            ).strip().lower()
 
             context = {
                 "concept_key": target_node.concept_key,
@@ -994,10 +1006,12 @@ async def generate_remediation_question_task(
                 "concept_description": target_node.description or "No additional description.",
                 "target_question_type": question_type,
                 "mcq_option_count": settings.default_mcq_options_count,
+                "difficulty_level": resolved_level,
                 "missed_question_text": missed_question_text,
                 "user_answer": user_answer,
                 "missing_keywords": ", ".join(missing_keywords) if missing_keywords else "Core concept reasoning",
                 "previous_questions": previous_questions,
+                "do_not_repeat": do_not_repeat_text,
                 "reference_style_summary": (workspace.reference_style_summary or "").strip() or "None provided.",
                 "source_chunks_text": format_source_chunks_for_prompt(chunks),
             }
@@ -1008,6 +1022,22 @@ async def generate_remediation_question_task(
                 response_model=GeneratedQuestionPayload,
                 thinking_budget=settings.gemini_diagnostic_thinking_budget,
             )
+
+            latest_stems = await fetch_workspace_question_stems(
+                session=bg_session,
+                workspace_id=workspace_id,
+            )
+            if is_duplicate_question_stem(
+                generated.question_text,
+                latest_stems,
+                threshold=settings.question_dedup_threshold,
+            ):
+                logger.info(
+                    "Skipped duplicate remediation question workspace=%s node=%s",
+                    workspace_id,
+                    node_id,
+                )
+                return
 
             bg_session.add(
                 DiagnosticQuestion(
@@ -1094,6 +1124,11 @@ async def prefetch_diagnostic_questions(
             if needed <= 0:
                 return
 
+            workspace_stems = await fetch_workspace_question_stems(
+                session=bg_session,
+                workspace_id=workspace_id,
+                prioritize_node_id=target_node.id,
+            )
             prompt_context = _build_question_prompt_context(
                 dag=dag,
                 node_by_key=node_by_key,
@@ -1102,6 +1137,9 @@ async def prefetch_diagnostic_questions(
                 root_gap_context=root_gap_context,
                 settings=settings,
                 fallback_chunks=workspace.source_chunks,
+                difficulty_level=workspace.difficulty_level,
+                reference_style_summary=workspace.reference_style_summary,
+                do_not_repeat_stems=workspace_stems,
             )
 
             generated_batch = await asyncio.gather(
@@ -1115,7 +1153,20 @@ async def prefetch_diagnostic_questions(
                     for _ in range(needed)
                 ]
             )
+            accepted_stems = list(workspace_stems)
             for generated in generated_batch:
+                if is_duplicate_question_stem(
+                    generated.question_text,
+                    accepted_stems,
+                    threshold=settings.question_dedup_threshold,
+                ):
+                    logger.info(
+                        "Skipped duplicate prefetched question workspace=%s node=%s",
+                        workspace.id,
+                        target_node.id,
+                    )
+                    continue
+                accepted_stems.append(generated.question_text)
                 bg_session.add(
                     DiagnosticQuestion(
                         workspace_id=workspace.id,
@@ -1343,6 +1394,11 @@ async def generate_next_diagnostic(
         )
 
     db_ms = (time.perf_counter() - t_db_start) * 1000.0
+    workspace_stems = await fetch_workspace_question_stems(
+        session=session,
+        workspace_id=workspace.id,
+        prioritize_node_id=target_node.id,
+    )
     prompt_context = _build_question_prompt_context(
         dag=dag,
         node_by_key=node_by_key,
@@ -1351,6 +1407,9 @@ async def generate_next_diagnostic(
         root_gap_context=root_gap_context,
         settings=settings,
         fallback_chunks=workspace.source_chunks,
+        difficulty_level=workspace.difficulty_level,
+        reference_style_summary=workspace.reference_style_summary,
+        do_not_repeat_stems=workspace_stems,
     )
     t_llm_start = time.perf_counter()
     question_row = await _create_and_persist_question(

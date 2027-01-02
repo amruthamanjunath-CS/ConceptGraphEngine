@@ -54,6 +54,12 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default="notes",
         server_default="notes",
     )
+    difficulty_level: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="auto",
+        server_default="auto",
+    )
     reference_filename: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
