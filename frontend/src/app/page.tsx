@@ -6,7 +6,6 @@ import {
   Columns2,
   FileText,
   FileUp,
-  Loader2,
   Lock,
   LogOut,
   Moon,
@@ -30,9 +29,9 @@ import {
 } from "@/components/DiagnosticPanel";
 import { NodeDetailDrawer } from "@/components/NodeDetailDrawer";
 import { OrbitalCore } from "@/components/OrbitalCore";
+import { OrbitalLoader } from "@/components/OrbitalLoader";
 import { PastPaperView } from "@/components/PastPaperView";
 import { SettingsModal } from "@/components/SettingsModal";
-import { AuthSkeleton, GraphCanvasSkeleton } from "@/components/Skeleton";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { useTheme } from "@/components/ThemeProvider";
 import { UploadSyllabusModal } from "@/components/UploadSyllabusModal";
@@ -1057,7 +1056,9 @@ export default function HomePage() {
     (!graph || graph.workspace_id !== activeWorkspaceId);
 
   if (checkingAuth || !currentUser) {
-    return <AuthSkeleton />;
+    return (
+      <OrbitalLoader variant="page" message="Loading your workspace..." />
+    );
   }
 
   return (
@@ -1571,7 +1572,7 @@ export default function HomePage() {
         }`}
       >
         {/* Focus-mode dimmed/paused ambient OrbitalCore watermark when graph or study view is active */}
-        {graph && !loadingWorkspaces && !loadingGraph && (
+        {graph && !loadingWorkspaces && !loadingGraph && !isWorkspaceSyncing && (
           <div className="pointer-events-none absolute bottom-5 right-5 z-0 hidden lg:block">
             <OrbitalCore size="sm" paused />
           </div>
@@ -1585,20 +1586,25 @@ export default function HomePage() {
           loadingGraph) && (
           <div
             className={
-              viewMode === "split" && graph && !loadingWorkspaces && !loadingGraph
+              viewMode === "split" &&
+              graph &&
+              !loadingWorkspaces &&
+              !loadingGraph &&
+              !isWorkspaceSyncing
                 ? "relative z-10 h-[42%] min-h-[220px] min-w-0 shrink-0 overflow-hidden lg:h-full lg:flex-1"
                 : "relative z-10 h-full min-h-[320px] w-full min-w-0 flex-1 overflow-hidden"
             }
           >
             {loadingWorkspaces || loadingGraph ? (
-              <GraphCanvasSkeleton label="Mapping your topics..." />
+              <OrbitalLoader
+                variant="area"
+                message="Mapping your topics..."
+              />
             ) : isWorkspaceSyncing ? (
-              <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
-                <Loader2 className="h-6 w-6 animate-spin text-accent-text" />
-                <p className="text-sm font-medium text-secondary">
-                  Loading your topic map...
-                </p>
-              </div>
+              <OrbitalLoader
+                variant="area"
+                message="Loading your topic map..."
+              />
             ) : graph ? (
               <ConceptGraphCanvas
                 key={`${graph.workspace_id}:${graph.nodes.length > 0 ? "ready" : "empty"}:${canvasMountVersion}`}
@@ -1678,6 +1684,7 @@ export default function HomePage() {
             <DiagnosticPanel
               isOpen={diagnosticOpen}
               viewMode={viewMode === "past_paper" ? "graph" : viewMode}
+              enableCloudDrafts={Boolean(currentUser)}
               workspaceIngestStatus={graph.ingest_status}
               loadingNext={loadingNextQuestion}
               submitting={submittingAnswer}

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.answer_draft import AnswerDraft
     from app.models.workspace import Workspace
 
 
@@ -24,3 +25,7 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     workspaces: Mapped[list["Workspace"]] = relationship(back_populates="owner")
+    answer_drafts: Mapped[list["AnswerDraft"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )

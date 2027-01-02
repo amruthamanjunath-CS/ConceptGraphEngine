@@ -30,6 +30,8 @@ import {
   ALL_QUESTION_TYPES,
   QUESTION_TYPE_LABELS,
   QUESTION_TYPE_SHORT_LABELS,
+  getAnswerDraft,
+  saveAnswerDraft,
   type ConceptNode,
   type DiagnosticNextResponse,
   type DiagnosticSubmitResponse,
@@ -51,6 +53,7 @@ export type DiagnosticViewMode = "graph" | "split" | "focus";
 interface DiagnosticPanelProps {
   isOpen: boolean;
   viewMode?: DiagnosticViewMode;
+  enableCloudDrafts?: boolean;
   workspaceIngestStatus?: string | null;
   loadingNext: boolean;
   submitting: boolean;
@@ -100,6 +103,13 @@ const REMEDIATION_POLL_INTERVAL_MS = 2000;
 const REMEDIATION_POLL_MAX_MS = 25000;
 const PACK_POLL_INTERVAL_MS = 2000;
 const PACK_POLL_MAX_MS = 25000;
+const DRAFT_AUTOSAVE_DEBOUNCE_MS = 1000;
+
+type DraftSyncStatus = "idle" | "saving" | "saved" | "error";
+
+function isDraftEligibleQuestionType(qType: QuestionType | undefined): boolean {
+  return qType === "short_answer" || qType === "long_answer" || qType === "applied";
+}
 
 const REASON_LABELS: Record<string, string> = {
   explicit_target: "Selected Topic",
@@ -114,6 +124,7 @@ const REASON_LABELS: Record<string, string> = {
 export function DiagnosticPanel({
   isOpen,
   viewMode,
+  enableCloudDrafts = false,
   workspaceIngestStatus,
   loadingNext,
   submitting,
@@ -159,9 +170,25 @@ export function DiagnosticPanel({
   const [remediationTimedOut, setRemediationTimedOut] = useState(false);
   const [packPollTimedOut, setPackPollTimedOut] = useState(false);
   const [retryPollNonce, setRetryPollNonce] = useState(0);
+  const [draftStatus, setDraftStatus] = useState<DraftSyncStatus>("idle");
   const activeTopicKeyRef = useRef<string>("");
+  const draftDebounceRef = useRef<number | null>(null);
+  const draftLoadSeqRef = useRef(0);
+  const draftSaveSeqRef = useRef(0);
+  const activeDraftQuestionIdRef = useRef<string | null>(null);
+  const lastSavedDraftRef = useRef<string>("");
+  const userDirtyDraftRef = useRef(false);
   const currentTopicKey = `${lockedNodeId ?? ""}|${activeNode?.id ?? ""}|${questionType}`;
   activeTopicKeyRef.current = currentTopicKey;
+
+  const isLocked = Boolean(lockedNodeId);
+  const rawQuestionForDraft = nextResponse?.question ?? null;
+  const activeQuestionForDraft =
+    isLocked && rawQuestionForDraft && rawQuestionForDraft.node_id !== lockedNodeId
+      ? null
+      : rawQuestionForDraft;
+  const activeDraftQuestionId = activeQuestionForDraft?.question_id ?? null;
+  const activeDraftQuestionType = activeQuestionForDraft?.question_type;
 
   useEffect(() => {
     if (!isFocusMode) {
@@ -184,6 +211,14 @@ export function DiagnosticPanel({
     setShowModelAnswer(false);
     setDismissedRootGapPrompt(false);
     setError(null);
+    if (draftDebounceRef.current !== null) {
+      window.clearTimeout(draftDebounceRef.current);
+      draftDebounceRef.current = null;
+    }
+    draftSaveSeqRef.current += 1;
+    lastSavedDraftRef.current = "";
+    userDirtyDraftRef.current = false;
+    setDraftStatus("idle");
     if (nextResponse?.status !== "remediation_pending") {
       setRemediationTimedOut(false);
     }
@@ -194,6 +229,86 @@ export function DiagnosticPanel({
     nextResponse?.all_mastered,
     nextResponse?.status,
   ]);
+
+  // Clear local draft state on successful answer submission (backend deletes DB row atomically)
+  useEffect(() => {
+    if (submitResponse === null) {
+      return;
+    }
+    if (draftDebounceRef.current !== null) {
+      window.clearTimeout(draftDebounceRef.current);
+      draftDebounceRef.current = null;
+    }
+    draftSaveSeqRef.current += 1;
+    lastSavedDraftRef.current = "";
+    userDirtyDraftRef.current = false;
+    setDraftStatus("idle");
+  }, [submitResponse]);
+
+  // Load cloud-synced draft for authenticated users when a text question is displayed
+  useEffect(() => {
+    activeDraftQuestionIdRef.current = activeDraftQuestionId;
+
+    if (
+      !isOpen ||
+      !enableCloudDrafts ||
+      !activeDraftQuestionId ||
+      !isDraftEligibleQuestionType(activeDraftQuestionType) ||
+      submitResponse !== null
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const expectedQuestionId = activeDraftQuestionId;
+    const loadSeq = ++draftLoadSeqRef.current;
+
+    void getAnswerDraft(expectedQuestionId)
+      .then((res) => {
+        if (
+          cancelled ||
+          draftLoadSeqRef.current !== loadSeq ||
+          activeDraftQuestionIdRef.current !== expectedQuestionId
+        ) {
+          return;
+        }
+        lastSavedDraftRef.current = res.draft_text;
+        if (!userDirtyDraftRef.current && res.draft_text) {
+          setSelectedAnswer(res.draft_text);
+          setDraftStatus("saved");
+        }
+      })
+      .catch(() => {
+        if (
+          cancelled ||
+          draftLoadSeqRef.current !== loadSeq ||
+          activeDraftQuestionIdRef.current !== expectedQuestionId
+        ) {
+          return;
+        }
+        setDraftStatus("error");
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isOpen,
+    enableCloudDrafts,
+    activeDraftQuestionId,
+    activeDraftQuestionType,
+    submitResponse,
+  ]);
+
+  // Clean up any pending auto-save timer on unmount
+  useEffect(() => {
+    return () => {
+      if (draftDebounceRef.current !== null) {
+        window.clearTimeout(draftDebounceRef.current);
+        draftDebounceRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setRemediationTimedOut(false);
@@ -306,12 +421,7 @@ export function DiagnosticPanel({
     return null;
   }
 
-  const isLocked = Boolean(lockedNodeId);
-  const rawQuestion = nextResponse?.question ?? null;
-  const question =
-    isLocked && rawQuestion && rawQuestion.node_id !== lockedNodeId
-      ? null
-      : rawQuestion;
+  const question = activeQuestionForDraft;
   const thresholdPct = Math.round(masteryThreshold * 100);
   const reasonLabel =
     (nextResponse?.selection_reason && REASON_LABELS[nextResponse.selection_reason]) ||
@@ -362,15 +472,93 @@ export function DiagnosticPanel({
     onQuestionTypeChange(nextType);
   }
 
+  function handleDraftTextChange(nextValue: string) {
+    setSelectedAnswer(nextValue);
+    userDirtyDraftRef.current = true;
+
+    if (
+      !enableCloudDrafts ||
+      !question ||
+      submitResponse !== null ||
+      !isDraftEligibleQuestionType(question.question_type)
+    ) {
+      return;
+    }
+
+    if (draftDebounceRef.current !== null) {
+      window.clearTimeout(draftDebounceRef.current);
+      draftDebounceRef.current = null;
+    }
+
+    if (nextValue === lastSavedDraftRef.current) {
+      setDraftStatus(nextValue.trim() ? "saved" : "idle");
+      return;
+    }
+
+    const targetQuestionId = question.question_id;
+    const saveSeq = ++draftSaveSeqRef.current;
+    draftDebounceRef.current = window.setTimeout(() => {
+      draftDebounceRef.current = null;
+      if (
+        activeDraftQuestionIdRef.current !== targetQuestionId ||
+        draftSaveSeqRef.current !== saveSeq
+      ) {
+        return;
+      }
+      setDraftStatus("saving");
+      void saveAnswerDraft(targetQuestionId, nextValue)
+        .then((res) => {
+          if (
+            activeDraftQuestionIdRef.current !== targetQuestionId ||
+            draftSaveSeqRef.current !== saveSeq
+          ) {
+            return;
+          }
+          lastSavedDraftRef.current = res.draft_text;
+          setDraftStatus(res.draft_text.trim() ? "saved" : "idle");
+        })
+        .catch(() => {
+          if (
+            activeDraftQuestionIdRef.current !== targetQuestionId ||
+            draftSaveSeqRef.current !== saveSeq
+          ) {
+            return;
+          }
+          setDraftStatus("error");
+        });
+    }, DRAFT_AUTOSAVE_DEBOUNCE_MS);
+  }
+
   function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!question || !selectedAnswer.trim() || submitting) {
       return;
     }
+    if (draftDebounceRef.current !== null) {
+      window.clearTimeout(draftDebounceRef.current);
+      draftDebounceRef.current = null;
+    }
+    draftSaveSeqRef.current += 1;
     setError(null);
     onClearError?.();
     onSubmitAnswer(question.question_id, selectedAnswer.trim());
   }
+
+  const draftStatusIndicator =
+    enableCloudDrafts && submitResponse === null && draftStatus !== "idle" ? (
+      <span
+        aria-live="polite"
+        className={`shrink-0 text-[11px] font-medium ${
+          draftStatus === "error" ? "text-amber-text" : "text-muted"
+        }`}
+      >
+        {draftStatus === "saving"
+          ? "Saving draft..."
+          : draftStatus === "saved"
+            ? "Draft saved"
+            : "Couldn't save draft"}
+      </span>
+    ) : null;
 
   const revealableModelAnswer =
     submitResponse?.model_answer ?? question?.model_answer ?? null;
@@ -1044,18 +1232,21 @@ export function DiagnosticPanel({
                         </motion.div>
                       ) : question.question_type === "short_answer" ? (
                         <div className="space-y-1.5">
-                          <label
-                            htmlFor="diagnostic-short-answer"
-                            className="block text-xs font-medium text-muted"
-                          >
-                            Your Answer (graded on core keywords — grammar &amp; wording flexible)
-                          </label>
+                          <div className="flex items-center justify-between gap-2">
+                            <label
+                              htmlFor="diagnostic-short-answer"
+                              className="block text-xs font-medium text-muted"
+                            >
+                              Your Answer (graded on core keywords — grammar &amp; wording flexible)
+                            </label>
+                            {draftStatusIndicator}
+                          </div>
                           <input
                             id="diagnostic-short-answer"
                             type="text"
                             value={selectedAnswer}
                             disabled={submitResponse !== null || submitting}
-                            onChange={(e) => setSelectedAnswer(e.target.value)}
+                            onChange={(e) => handleDraftTextChange(e.target.value)}
                             placeholder="Include the key technical terms..."
                             className={`w-full rounded-xl border border-border-strong bg-surface text-primary placeholder:text-muted/70 focus:border-accent focus:outline-none disabled:opacity-70 ${
                               isFocusMode ? "px-4 py-3 text-base" : "px-3.5 py-2.5 text-sm"
@@ -1064,20 +1255,23 @@ export function DiagnosticPanel({
                         </div>
                       ) : (
                         <div className="space-y-1.5">
-                          <label
-                            htmlFor="diagnostic-long-answer"
-                            className="block text-xs font-medium text-muted"
-                          >
-                            {question.question_type === "applied"
-                              ? "Your Working / Result (key terms & final result graded flexibly)"
-                              : "Your Explanation (graded on core concepts — no grammar penalty)"}
-                          </label>
+                          <div className="flex items-center justify-between gap-2">
+                            <label
+                              htmlFor="diagnostic-long-answer"
+                              className="block text-xs font-medium text-muted"
+                            >
+                              {question.question_type === "applied"
+                                ? "Your Working / Result (key terms & final result graded flexibly)"
+                                : "Your Explanation (graded on core concepts — no grammar penalty)"}
+                            </label>
+                            {draftStatusIndicator}
+                          </div>
                           <textarea
                             id="diagnostic-long-answer"
                             rows={isFocusMode ? 8 : 5}
                             value={selectedAnswer}
                             disabled={submitResponse !== null || submitting}
-                            onChange={(e) => setSelectedAnswer(e.target.value)}
+                            onChange={(e) => handleDraftTextChange(e.target.value)}
                             placeholder={
                               question.question_type === "applied"
                                 ? "Show your calculation, trace, or design steps..."

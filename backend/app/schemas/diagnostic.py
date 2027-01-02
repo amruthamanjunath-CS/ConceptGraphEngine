@@ -1,5 +1,6 @@
 """Pydantic v2 schemas for multi-format questions, study packs, BKT updates, and root-gap traces."""
 
+from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
@@ -286,3 +287,24 @@ class DemoQuestionResponse(BaseModel):
     has_question: bool
     question: DemoQuestionItem | None = None
     available_count: int = 0
+
+
+class AnswerDraftUpsertRequest(BaseModel):
+    """Request payload for saving or clearing a cloud-synced answer draft."""
+
+    draft_text: str
+
+
+class AnswerDraftResponse(BaseModel):
+    """Response payload for loading or saving a cloud-synced answer draft."""
+
+    question_id: UUID
+    draft_text: str
+    updated_at: datetime | None = None
+
+
+class AnswerDraftDeleteResponse(BaseModel):
+    """Response payload for deleting a cloud-synced answer draft."""
+
+    question_id: UUID
+    deleted: bool

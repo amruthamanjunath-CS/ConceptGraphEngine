@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     )
     default_mcq_options_count: int = Field(default=4, ge=2, le=6)
     diagnostic_prefetch_count: int = Field(default=2, ge=0, le=5)
+    max_answer_draft_chars: int = Field(default=10000, ge=100)
     gemini_diagnostic_thinking_budget: int | None = Field(default=0, ge=0)
     gemini_extraction_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
 

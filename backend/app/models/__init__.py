@@ -1,5 +1,6 @@
 """ORM models package."""
 
+from app.models.answer_draft import AnswerDraft
 from app.models.base import Base
 from app.models.concept_node import ConceptNode
 from app.models.diagnostic_question import DiagnosticQuestion
@@ -13,6 +14,7 @@ from app.models.workspace_settings import WorkspaceSettings
 
 __all__ = [
     "Base",
+    "AnswerDraft",
     "Workspace",
     "WorkspaceSettings",
     "ConceptNode",

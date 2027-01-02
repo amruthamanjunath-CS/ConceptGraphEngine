@@ -15,7 +15,7 @@ import { ConceptGraphCanvas } from "@/components/ConceptGraphCanvas";
 import { DiagnosticPanel } from "@/components/DiagnosticPanel";
 import { NodeDetailDrawer } from "@/components/NodeDetailDrawer";
 import { OrbitalCore } from "@/components/OrbitalCore";
-import { GraphCanvasSkeleton } from "@/components/Skeleton";
+import { OrbitalLoader } from "@/components/OrbitalLoader";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { buttonTap, EASE_OUT, modalBackdrop, modalPanel } from "@/lib/motion";
 import {
@@ -428,9 +428,12 @@ export default function ExplorePage() {
           </div>
         )}
 
-        <div className="relative z-10 flex-1 overflow-hidden">
+        <div className="relative z-10 h-full min-w-0 flex-1 overflow-hidden">
           {loadingWorkspaces || loadingGraph ? (
-            <GraphCanvasSkeleton label="Loading public courses..." />
+            <OrbitalLoader
+              variant="area"
+              message="Loading public courses..."
+            />
           ) : graph ? (
             <ConceptGraphCanvas
               graph={graph}

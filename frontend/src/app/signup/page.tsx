@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { AuthCard } from "@/components/AuthCard";
-import { AuthSkeleton } from "@/components/Skeleton";
+import { OrbitalLoader } from "@/components/OrbitalLoader";
 import { ApiError, getCurrentUser, registerUser } from "@/lib/api";
 import { getAuthToken, setAuthToken } from "@/lib/auth";
 import { buttonTap } from "@/lib/motion";
@@ -67,7 +67,9 @@ export default function SignupPage() {
   }
 
   if (checkingSession) {
-    return <AuthSkeleton />;
+    return (
+      <OrbitalLoader variant="page" message="Checking your session..." />
+    );
   }
 
   return (

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base, UUIDPrimaryKeyMixin, utc_now
 
 if TYPE_CHECKING:
+    from app.models.answer_draft import AnswerDraft
     from app.models.concept_node import ConceptNode
     from app.models.workspace import Workspace
 
@@ -73,3 +74,7 @@ class DiagnosticQuestion(UUIDPrimaryKeyMixin, Base):
 
     workspace: Mapped["Workspace"] = relationship(back_populates="diagnostic_questions")
     node: Mapped["ConceptNode"] = relationship(back_populates="diagnostic_questions")
+    answer_drafts: Mapped[list["AnswerDraft"]] = relationship(
+        back_populates="question",
+        cascade="all, delete-orphan",
+    )

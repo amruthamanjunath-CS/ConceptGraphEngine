@@ -11,13 +11,15 @@ from uuid import UUID
 
 from fastapi import BackgroundTasks
 import networkx as nx
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from app.core.config import Settings
 from app.core.database import get_session_factory
 from app.core.llm import LLMProvider
+from app.models.answer_draft import AnswerDraft
 from app.models.base import utc_now
 from app.models.concept_node import ConceptNode
 from app.models.diagnostic_question import DiagnosticQuestion
@@ -25,6 +27,8 @@ from app.models.prerequisite_edge import PrerequisiteEdge
 from app.models.user_mastery import UserMastery
 from app.models.workspace import Workspace
 from app.schemas.diagnostic import (
+    AnswerDraftDeleteResponse,
+    AnswerDraftResponse,
     DiagnosticNextRequest,
     DiagnosticNextResponse,
     DiagnosticQuestionPublic,
@@ -107,6 +111,10 @@ class DiagnosticQuestionOwnershipError(Exception):
 
 class DiagnosticQuestionAlreadyAnsweredError(Exception):
     """Raised when a learner attempts to submit an already-graded diagnostic question."""
+
+
+class AnswerDraftTooLongError(Exception):
+    """Raised when a draft exceeds Settings.max_answer_draft_chars."""
 
 
 def is_remediation_pending(
@@ -1561,6 +1569,20 @@ async def submit_diagnostic_answer(
         )
         recommended_next_node_id = root_gap.node_id
 
+    draft_user_uuid: UUID | None = owner_id
+    if draft_user_uuid is None:
+        try:
+            draft_user_uuid = UUID(user_id)
+        except ValueError:
+            draft_user_uuid = None
+    if draft_user_uuid is not None:
+        await session.execute(
+            delete(AnswerDraft).where(
+                AnswerDraft.user_id == draft_user_uuid,
+                AnswerDraft.question_id == question.id,
+            )
+        )
+
     await session.commit()
 
     # Silently enqueue mistake-triggered background remediation (zero UI buffering)
@@ -1610,4 +1632,145 @@ async def submit_diagnostic_answer(
         root_gap=root_gap,
         root_gap_trace=root_gap_trace,
         recommended_next_node_id=recommended_next_node_id,
+    )
+
+
+async def _load_owned_question_for_draft(
+    session: AsyncSession,
+    question_id: UUID,
+    user_id: UUID,
+) -> DiagnosticQuestion:
+    """Load a DiagnosticQuestion and verify the caller owns both the workspace and question."""
+    result = await session.execute(
+        select(DiagnosticQuestion)
+        .where(DiagnosticQuestion.id == question_id)
+        .options(selectinload(DiagnosticQuestion.workspace))
+    )
+    question = result.scalar_one_or_none()
+    if question is None:
+        raise DiagnosticQuestionNotFoundError(f"Diagnostic question {question_id} not found.")
+    workspace = question.workspace
+    if workspace is None or workspace.owner_id != user_id:
+        raise DiagnosticQuestionOwnershipError(
+            "You do not have access to this workspace or question."
+        )
+    if question.user_id != str(user_id):
+        raise DiagnosticQuestionOwnershipError(
+            "Diagnostic question belongs to a different user."
+        )
+    return question
+
+
+async def get_answer_draft(
+    session: AsyncSession,
+    question_id: UUID,
+    user_id: UUID,
+) -> AnswerDraftResponse:
+    """Fetch the authenticated user's saved draft for a question (empty string if none)."""
+    question = await _load_owned_question_for_draft(session, question_id, user_id)
+    result = await session.execute(
+        select(AnswerDraft).where(
+            AnswerDraft.user_id == user_id,
+            AnswerDraft.workspace_id == question.workspace_id,
+            AnswerDraft.question_id == question.id,
+        )
+    )
+    draft = result.scalar_one_or_none()
+    if draft is None:
+        return AnswerDraftResponse(question_id=question.id, draft_text="", updated_at=None)
+    return AnswerDraftResponse(
+        question_id=draft.question_id,
+        draft_text=draft.draft_text,
+        updated_at=draft.updated_at,
+    )
+
+
+async def upsert_answer_draft(
+    session: AsyncSession,
+    question_id: UUID,
+    user_id: UUID,
+    draft_text: str,
+    settings: Settings,
+) -> AnswerDraftResponse:
+    """Upsert a user's cloud-synced draft, or delete it when trimmed text is empty."""
+    if len(draft_text) > settings.max_answer_draft_chars:
+        raise AnswerDraftTooLongError(
+            f"Draft exceeds maximum length of {settings.max_answer_draft_chars} characters."
+        )
+
+    question = await _load_owned_question_for_draft(session, question_id, user_id)
+
+    if not draft_text.strip():
+        await session.execute(
+            delete(AnswerDraft).where(
+                AnswerDraft.user_id == user_id,
+                AnswerDraft.question_id == question.id,
+            )
+        )
+        await session.commit()
+        return AnswerDraftResponse(question_id=question.id, draft_text="", updated_at=None)
+
+    now = utc_now()
+    result = await session.execute(
+        select(AnswerDraft).where(
+            AnswerDraft.user_id == user_id,
+            AnswerDraft.question_id == question.id,
+        )
+    )
+    draft = result.scalar_one_or_none()
+    if draft is None:
+        draft = AnswerDraft(
+            user_id=user_id,
+            workspace_id=question.workspace_id,
+            question_id=question.id,
+            draft_text=draft_text,
+            updated_at=now,
+        )
+        session.add(draft)
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            retry_res = await session.execute(
+                select(AnswerDraft).where(
+                    AnswerDraft.user_id == user_id,
+                    AnswerDraft.question_id == question.id,
+                )
+            )
+            draft = retry_res.scalar_one()
+            draft.workspace_id = question.workspace_id
+            draft.draft_text = draft_text
+            draft.updated_at = now
+            await session.commit()
+    else:
+        draft.workspace_id = question.workspace_id
+        draft.draft_text = draft_text
+        draft.updated_at = now
+        await session.commit()
+
+    await session.refresh(draft)
+    return AnswerDraftResponse(
+        question_id=draft.question_id,
+        draft_text=draft.draft_text,
+        updated_at=draft.updated_at,
+    )
+
+
+async def delete_answer_draft(
+    session: AsyncSession,
+    question_id: UUID,
+    user_id: UUID,
+) -> AnswerDraftDeleteResponse:
+    """Delete the user's cloud-synced draft for a question if present."""
+    question = await _load_owned_question_for_draft(session, question_id, user_id)
+    result = await session.execute(
+        delete(AnswerDraft).where(
+            AnswerDraft.user_id == user_id,
+            AnswerDraft.question_id == question.id,
+        )
+    )
+    await session.commit()
+    return AnswerDraftDeleteResponse(
+        question_id=question.id,
+        deleted=bool(result.rowcount),
     )

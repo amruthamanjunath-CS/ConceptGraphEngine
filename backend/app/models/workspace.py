@@ -10,6 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.answer_draft import AnswerDraft
     from app.models.concept_node import ConceptNode
     from app.models.diagnostic_question import DiagnosticQuestion
     from app.models.prerequisite_edge import PrerequisiteEdge
@@ -113,6 +114,10 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     reference_paper_questions: Mapped[list["ReferencePaperQuestion"]] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+    )
+    answer_drafts: Mapped[list["AnswerDraft"]] = relationship(
         back_populates="workspace",
         cascade="all, delete-orphan",
     )

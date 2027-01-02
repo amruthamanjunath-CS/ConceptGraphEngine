@@ -79,6 +79,7 @@ def test_default_llm_timeout_and_prefetch_config(test_settings: Settings) -> Non
     )
     assert minimal.llm_timeout_seconds == 35.0
     assert minimal.diagnostic_prefetch_count == 2
+    assert minimal.max_answer_draft_chars == 10000
     assert minimal.gemini_diagnostic_thinking_budget == 0
     assert minimal.gemini_extraction_temperature == 0.0
     assert minimal.study_pack_concurrency == 3

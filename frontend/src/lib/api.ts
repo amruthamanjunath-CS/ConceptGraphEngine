@@ -392,6 +392,17 @@ export interface DiagnosticSubmitRequest {
   user_answer: string;
 }
 
+export interface AnswerDraftResponse {
+  question_id: string;
+  draft_text: string;
+  updated_at: string | null;
+}
+
+export interface AnswerDraftDeleteResponse {
+  question_id: string;
+  deleted: boolean;
+}
+
 export interface RootGapStep {
   node_id: string;
   concept_key: string;
@@ -854,6 +865,46 @@ export async function submitDiagnosticAnswer(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function getAnswerDraft(
+  questionId: string
+): Promise<AnswerDraftResponse> {
+  const baseUrl = getPublicApiUrl();
+  return requestJson<AnswerDraftResponse>(
+    `${baseUrl}/api/diagnostic/questions/${encodeURIComponent(questionId)}/draft`,
+    {
+      method: "GET",
+      cache: "no-store",
+    }
+  );
+}
+
+export async function saveAnswerDraft(
+  questionId: string,
+  draftText: string
+): Promise<AnswerDraftResponse> {
+  const baseUrl = getPublicApiUrl();
+  return requestJson<AnswerDraftResponse>(
+    `${baseUrl}/api/diagnostic/questions/${encodeURIComponent(questionId)}/draft`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ draft_text: draftText }),
+    }
+  );
+}
+
+export async function deleteAnswerDraft(
+  questionId: string
+): Promise<AnswerDraftDeleteResponse> {
+  const baseUrl = getPublicApiUrl();
+  return requestJson<AnswerDraftDeleteResponse>(
+    `${baseUrl}/api/diagnostic/questions/${encodeURIComponent(questionId)}/draft`,
+    {
+      method: "DELETE",
     }
   );
 }
